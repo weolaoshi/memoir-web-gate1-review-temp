@@ -1,0 +1,74 @@
+=== 1. FRONTEND TYPE-CHECK ===
+$ cd frontend && npm run type-check
+
+> memoir-frontend@0.1.0 type-check
+> vue-tsc --noEmit
+
+EXIT=0
+
+=== 2. FRONTEND VITEST (FULL) ===
+$ cd frontend && npx vitest run
+
+[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90mZ:/老人个人回忆录工具/memoir-web/frontend[39m
+
+ [32m✓[39m tests/conversation-state-machine.spec.ts [2m([22m[2m33 tests[22m[2m)[22m[32m 35[2mms[22m[39m
+ [32m✓[39m tests/conversation-messages.spec.ts [2m([22m[2m6 tests[22m[2m)[22m[32m 58[2mms[22m[39m
+ [32m✓[39m tests/browser-voice-adapter.spec.ts [2m([22m[2m31 tests[22m[2m)[22m[33m 813[2mms[22m[39m
+ [32m✓[39m tests/conversation-controller.spec.ts [2m([22m[2m44 tests[22m[2m)[22m[33m 1190[2mms[22m[39m
+ [32m✓[39m tests/app.spec.ts [2m([22m[2m1 test[22m[2m)[22m[32m 183[2mms[22m[39m
+ [32m✓[39m tests/pages.spec.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 626[2mms[22m[39m
+   [32m✓[39m T1.1 / T1.3.2 pages [2m(3)[22m
+     [33m[2m✓[22m[39m conversation page starts in ready state with the start button and no mock dialogue[32m 300[2mms[22m[39m
+ [32m✓[39m tests/conversation-page.spec.ts [2m([22m[2m22 tests[22m[2m)[22m[33m 542[2mms[22m[39m
+ [32m✓[39m tests/http.spec.ts [2m([22m[2m4 tests[22m[2m)[22m[32m 12[2mms[22m[39m
+ [32m✓[39m tests/realtime-bridge-client.spec.ts [2m([22m[2m16 tests[22m[2m)[22m[32m 22[2mms[22m[39m
+ [32m✓[39m tests/audio-capture-pipeline.spec.ts [2m([22m[2m11 tests[22m[2m)[22m[32m 29[2mms[22m[39m
+ [32m✓[39m tests/story-list.spec.ts [2m([22m[2m2 tests[22m[2m)[22m[32m 33[2mms[22m[39m
+
+[2m Test Files [22m [1m[32m11 passed[39m[22m[90m (11)[39m
+[2m      Tests [22m [1m[32m173 passed[39m[22m[90m (173)[39m
+[2m   Start at [22m 14:12:04
+[2m   Duration [22m 58.98s[2m (environment 95%, import 2%, transform 1%, tests 1%)[22m
+
+[2mEnvironment [22m [33mjsdom was created 11 times[39m[2m · 317.85s total, 95% of tracked time[22m
+[2m            [22m [2mcreate it once per worker with [22m[33mpool: 'vmThreads'[39m[2m (keeps per-file isolation) or [22m[33misolate: false[39m[2m (shares it across files)[22m
+[2m            [22m [2mlearn more: https://vitest.dev/guide/improving-performance#test-environments[22m
+
+EXIT=0
+
+=== 3. FRONTEND BUILD ===
+$ cd frontend && npm run build
+
+> memoir-frontend@0.1.0 build
+> vue-tsc --noEmit && vite build
+
+[36mvite v8.4.6 [32mbuilding client environment for production...[36m[39m
+transforming...
+✓ 77 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                              0.42 kB │ gzip:  0.30 kB
+dist/assets/copy-D32gR2Xo.css                0.15 kB │ gzip:  0.14 kB
+dist/assets/CaregiverHomeView-VPZE2Dlu.css   0.17 kB │ gzip:  0.14 kB
+dist/assets/PageHeader-CVnwrOdJ.css          0.55 kB │ gzip:  0.29 kB
+dist/assets/StoriesView-xh3WOFP5.css         1.17 kB │ gzip:  0.44 kB
+dist/assets/ElderHomeView-h8r1gCRM.css       1.63 kB │ gzip:  0.53 kB
+dist/assets/index-CUmvt5sM.css               1.92 kB │ gzip:  0.88 kB
+dist/assets/ConversationView-C1EGBVPH.css    5.26 kB │ gzip:  1.18 kB
+dist/assets/CaregiverHomeView-BhE46s1C.js    0.51 kB │ gzip:  0.34 kB
+dist/assets/PageHeader-CTJ3oROO.js           0.81 kB │ gzip:  0.54 kB
+dist/assets/ElderHomeView-CerSAQNB.js        1.30 kB │ gzip:  0.67 kB
+dist/assets/StoriesView-CmtYM8Ul.js          2.01 kB │ gzip:  0.95 kB
+dist/assets/copy-2ixHamtJ.js                 2.75 kB │ gzip:  1.40 kB
+dist/assets/ConversationView-BlTHiiT_.js    21.93 kB │ gzip:  6.45 kB
+dist/assets/index-hzz8VTUV.js               92.22 kB │ gzip: 35.63 kB
+
+[32m✓ built in 1.44s[39m
+EXIT=0
+
+=== 4. BACKEND PYTEST (FULL REGRESSION) ===
+$ cd backend && .venv/Scripts/python.exe -m pytest -q
+........................................................................ [ 75%]
+........................                                                 [100%]
+96 passed in 11.80s
+EXIT=0
