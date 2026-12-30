@@ -1,0 +1,30 @@
+T3-BATCH-03-GATE-01 MANIFEST (file.kiwi delivery)
+Base: d800c9e | HEAD: 328b6215299227e76ace120d5c3c61bd9db00e13
+Workspace status: clean (no uncommitted changes)
+
+TOP-LEVEL FILES:
+T3-BATCH-03-GATE-01-DELIVERY.zip	184320 B	SHA-256 ff8f919a50cb605660b16ec2c669c47c80bd0920aad73b9f1a743e2fc94f12a5
+T3-BATCH-03-GATE-01-REPORT.md	7496 B	SHA-256 25cc006593a6d38530378356d8afd2f4dcb424b92c55a0abb4a9b52926d815f5
+
+ZIP CONTENTS (21 entries):
+T3-batch-03-gate-1/CHANGED_FILES.md	4186 B	SHA-256 ed06d7ab62621747a42d9b4dfc87d537a7f3d32b5604c5dd7f211c504481cd4c
+T3-batch-03-gate-1/README.md	2553 B	SHA-256 7b7806ea2e13413de526016714c92087caa4d95ee69c4c48f83cf766c002446f
+T3-batch-03-gate-1/REVIEW_REPORT_T3_BATCH_03_GATE_1_2026-12-30.md	5614 B	SHA-256 68342e1afbf48bb842238e639e6d6263789dd0fb8c5814e8401f09be9c95ef24
+T3-batch-03-gate-1/T3_BATCH_03_GATE_1_CODE_DIFF.patch	110767 B	SHA-256 e86279f41d98bb02ff0fc3d1c312d3005c2d68c28158b972acafa7c6db3cb4d9
+T3-batch-03-gate-1/T3_BATCH_03_GATE_1_COMMAND_OUTPUT.txt	4046 B	SHA-256 1a0febec3580380d12d4f0347528bd77dd07ef019bb3931a550c13e3fff33f9b
+T3-batch-03-gate-1/backend/tests/test_voice_bridge_gate1_protocol.py	3801 B	SHA-256 7d8211e9c0caef9dc8c153239e05cc7b4084f2ac70eef49145824742fb647f8f
+T3-batch-03-gate-1/docs/API_SPEC.md	6453 B	SHA-256 cc871056fa3bdb341021fbafdd556d53c56a0e94ae66522077567b9b9d5b0a40
+T3-batch-03-gate-1/docs/CHANGELOG.md	61794 B	SHA-256 d2efad14fdb79faa28c9bdc1f9f8fbed42bc39d2ef77c0f07bbec4967623300f
+T3-batch-03-gate-1/docs/DECISIONS.md	79849 B	SHA-256 8b4f0e15535d9ecad3ddd69089d7ff50de95e17b8c915232d6613dd946c8aca2
+T3-batch-03-gate-1/docs/T3-BATCH-03-PLAN.md	39606 B	SHA-256 6696ea78c7a298161c85519b3fb106e740ca018ad33f0c3ed772d2cc22db05b3
+T3-batch-03-gate-1/docs/TASKS.md	50024 B	SHA-256 f6830b5b1f0037674d4b042bd0acfd4785922d010a55d277525f125798c04f07
+T3-batch-03-gate-1/docs/reports/T3_BATCH_03_GATE_1_CODE_DIFF.patch	110767 B	SHA-256 e86279f41d98bb02ff0fc3d1c312d3005c2d68c28158b972acafa7c6db3cb4d9
+T3-batch-03-gate-1/docs/reports/T3_BATCH_03_GATE_1_COMMAND_OUTPUT.txt	4046 B	SHA-256 1a0febec3580380d12d4f0347528bd77dd07ef019bb3931a550c13e3fff33f9b
+T3-batch-03-gate-1/frontend/src/api/http.ts	1910 B	SHA-256 8cf28cef69632ef388c4e65666cb94ed00914b5646a2710aa597167a45fc145b
+T3-batch-03-gate-1/frontend/src/controllers/voice/audioCapturePipeline.ts	10123 B	SHA-256 123f5e5990fdabe3260a9d8f03a2c24137134bdb271e645a4c4769da95ae132e
+T3-batch-03-gate-1/frontend/src/controllers/voice/audioWorklet.ts	1051 B	SHA-256 cc036c3c3cd9633ee93de1f15ae5e3f621126627958568cfab0c6db2732d4eac
+T3-batch-03-gate-1/frontend/src/controllers/voice/pcm-processor.worklet.ts	6676 B	SHA-256 fc8a4b5e6c89f088f3117e1699d8fe7250b6cca2e69db770d5296f96108b6f9f
+T3-batch-03-gate-1/frontend/src/controllers/voice/realtimeBridgeClient.ts	17810 B	SHA-256 bb6467705aa4652ec07867536003ecc3a3e99e682e1b23785717e9cbdcc9b40d
+T3-batch-03-gate-1/frontend/tests/audio-capture-pipeline.spec.ts	14645 B	SHA-256 3415efff0ba1c4474e6b502029b259df774d8efe7d121ab6a5bd63a3d09806e0
+T3-batch-03-gate-1/frontend/tests/fixtures/bridge-gate1-contract.json	6185 B	SHA-256 28a2fafa6f92820d0f376d8215c83536fab6bd3e53bad6028626f1bbfffa507d
+T3-batch-03-gate-1/frontend/tests/realtime-bridge-client.spec.ts	15865 B	SHA-256 ad7df7b7f63fd29f60d5acad72f5203a5874decb7db6945f8203fe252754565c
