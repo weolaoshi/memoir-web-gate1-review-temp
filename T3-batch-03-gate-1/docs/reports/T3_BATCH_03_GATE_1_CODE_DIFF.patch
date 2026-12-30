@@ -1,0 +1,2216 @@
+diff --git a/backend/tests/test_voice_bridge_gate1_protocol.py b/backend/tests/test_voice_bridge_gate1_protocol.py
+new file mode 100644
+index 0000000..da47c6b
+--- /dev/null
++++ b/backend/tests/test_voice_bridge_gate1_protocol.py
+@@ -0,0 +1,92 @@
++"""T3-BATCH-03 交付门一：前后端共享协议契约集成测试（只读契约，不改后端业务代码）。
++
++与 `frontend/tests/fixtures/bridge-gate1-contract.json` 共用同一夹具：
++- 验证前端客户端产生的 6 类上行消息可被 `bridge.py` 实际解析；
++- 验证 640 B 上行帧通过 `decode_audio_frame`，641 B / 非法 Base64 被拒绝；
++- 验证 `map_doubao_event` 产出的 11 类下行消息 + `session.created` 与前端 12 类解析器字段完全一致；
++- 验证空闲超时在 `bridge.py` 的真实语义（error + close，无 session.closed）。
++"""
++
++from __future__ import annotations
++
++import base64
++import json
++from pathlib import Path
++
++import pytest
++
++from app.services.voice.bridge import (
++    CLIENT_MESSAGE_TYPES,
++    ERR_SESSION_IDLE_TIMEOUT,
++    decode_audio_frame,
++    map_doubao_event,
++    parse_client_message,
++    parse_start_message,
++)
++from app.services.voice.doubao_protocol import DoubaoEvent
++
++FIXTURE = Path(__file__).resolve().parents[2] / "frontend" / "tests" / "fixtures" / "bridge-gate1-contract.json"
++
++
++@pytest.fixture(scope="module")
++def contract() -> dict:
++    return json.loads(FIXTURE.read_text(encoding="utf-8"))
++
++
++def test_shared_upstream_contract_is_accepted_by_backend(contract: dict) -> None:
++    upstream = contract["upstream"]
++    assert [m["type"] for m in upstream] == [
++        "session.start",
++        "audio.append",
++        "response.cancel",
++        "session.pause",
++        "session.resume",
++        "session.end",
++    ]
++    start = upstream[0]
++    assert parse_start_message(json.dumps(start)) == (start["token"], start["sessionId"])
++    assert start["sessionId"].startswith("vs_")
++
++    for message in upstream[1:]:
++        parsed = parse_client_message(json.dumps(message))
++        assert parsed["type"] in CLIENT_MESSAGE_TYPES
++
++    audio = parse_client_message(json.dumps(upstream[1]))
++    decoded = decode_audio_frame(audio)
++    assert decoded is not None and len(decoded) == 640
++
++
++def test_audio_frame_limit_and_invalid_base64(contract: dict) -> None:
++    oversized = {"type": "audio.append", "pcmBase64": base64.b64encode(bytes(641)).decode("ascii")}
++    assert decode_audio_frame(oversized) is None
++    assert decode_audio_frame({"type": "audio.append", "pcmBase64": "not-base64!"}) is None
++    assert decode_audio_frame({"type": "audio.append", "pcmBase64": ""}) is None
++    assert len(base64.b64decode(contract["upstream"][1]["pcmBase64"])) == 640
++
++
++def test_shared_downstream_contract_matches_frontend_parser(contract: dict) -> None:
++    expected = {m["type"]: m for m in contract["downstream"]}
++    assert len(expected) == 12
++    assert "session.created" in expected  # 由 run_bridge 在 client.open() 后直接下发，非 map_doubao_event
++
++    mapped: dict[str, dict] = {}
++    for raw_event in contract["doubao_events"]:
++        mapped_events = map_doubao_event(DoubaoEvent(raw_event["type"], None, raw_event["payload"]))
++        assert len(mapped_events.messages) == 1
++        message = mapped_events.messages[0]
++        mapped[message["type"]] = message
++
++    assert set(expected) - {"session.created"} == set(mapped)
++    for message_type, message in mapped.items():
++        assert message["type"] == message_type
++        if message_type == "error":
++            continue
++        for key, value in expected[message_type].items():
++            if key == "type":
++                continue
++            assert message[key] == value, (message_type, key)
++    # map_doubao_event 对豆包 45000003 保留原始错误码；空闲超时 VOICE_SESSION_IDLE_TIMEOUT 由 _finalize 下发
++    assert mapped["error"]["code"] == "45000003"
++    assert mapped["error"]["category"] == "recoverable"
++    assert expected["error"]["code"] == ERR_SESSION_IDLE_TIMEOUT
++    assert expected["error"]["category"] == "recoverable"
+diff --git a/docs/API_SPEC.md b/docs/API_SPEC.md
+index 142d666..c7777a6 100644
+--- a/docs/API_SPEC.md
++++ b/docs/API_SPEC.md
+@@ -100,5 +100,5 @@
+ - 后续消息（浏览器 → 后端）：`audio.append{pcmBase64}`（解码后 1—640 字节，经缓冲按 640 字节帧转发）、`response.cancel`、`session.pause`、`session.resume`、`session.end`。
+ - 下行消息（后端 → 浏览器）：`session.created{sessionId}`、`transcript.started{itemId?}`、`transcript.delta{delta,itemId?}`、`transcript.completed{text,itemId?}`、`assistant.text.delta{delta}`、`assistant.text.done{text}`、`assistant.audio.started`、`assistant.audio.delta{pcmBase64}`、`assistant.audio.done`、`response.canceled`、`session.closed`、`error{code,category,message}`（`category` ∈ `recoverable`/`reconnect`/`fatal`；`message` 为内部诊断，不直接展示给老人）。
+ - 限制（S6）：单条消息 UTF-8 字节数 > `VOICE_MAX_MESSAGE_BYTES`（默认 16384）→ `error{VOICE_MESSAGE_TOO_LARGE}` + `1009`；单连接消息速率超过令牌桶（默认 100 条/秒、突发 200）→ `error{VOICE_RATE_LIMITED}` + `4429`；非法 JSON/缺 `type`/嵌套过深 → `error{VOICE_PROTOCOL_ERROR}` + `1008`；未知类型或重复 `session.start` → `error{VOICE_UNSUPPORTED_MESSAGE}` + `1008`；音频帧非法 → `error{VOICE_AUDIO_FRAME_INVALID}` + `1008`。
+-- 关闭：`session.end` → 上游 `session.close` → 收 `session.closed` → 回 `session.closed` → 关闭 `1000`；上游未确认 → `error{VOICE_UPSTREAM_CLOSE_UNCONFIRMED, recoverable}` + `1011`（不伪造 `session.closed`）；上游 `error` → 按 `classify_error` 分类转发 `error` 后关闭 `1011`；上游断连 → `error{VOICE_UPSTREAM_DISCONNECTED, reconnect}` + `1011`；空闲超时 → `error{VOICE_SESSION_IDLE_TIMEOUT, recoverable}` + `session.closed` + `1000`；浏览器异常断开时后端兜底关闭上游。
++- 关闭：`session.end` → 上游 `session.close` → 收 `session.closed` → 回 `session.closed` → 关闭 `1000`；上游未确认 → `error{VOICE_UPSTREAM_CLOSE_UNCONFIRMED, recoverable}` + `1011`（不伪造 `session.closed`）；上游 `error` → 按 `classify_error` 分类转发 `error` 后关闭 `1011`；上游断连 → `error{VOICE_UPSTREAM_DISCONNECTED, reconnect}` + `1011`；空闲超时 → `error{VOICE_SESSION_IDLE_TIMEOUT, recoverable}` + `1000`（`bridge.py::_finalize` 不发送 `session.closed`，前端必须兼容 `error` 与 WebSocket close，不得依赖 `session.closed` 判断空闲超时结束）；浏览器异常断开时后端兜底关闭上游。
+ - 认证失败频率：每 IP 超过 `VOICE_AUTH_FAILURES_PER_MINUTE`（默认 10 次/分钟）后，后续连接直接 `error{VOICE_AUTH_RATE_LIMITED, fatal}` + `4401`。
+diff --git a/docs/CHANGELOG.md b/docs/CHANGELOG.md
+index b752c4c..cf95508 100644
+--- a/docs/CHANGELOG.md
++++ b/docs/CHANGELOG.md
+@@ -1,5 +1,11 @@
+ # CHANGELOG
+ 
++## 阶段 3 T3-BATCH-03 交付门一：桥接与上行音频（待复审）- 2026-12-30
++- 依据用户正式授权与 `docs/T3-BATCH-03-PLAN.md` §C.1 实施门一；**未开始门二/门三，未调用真实豆包 API、未配置真实 API Key、未开通付费服务、费用 0 元，默认 `VOICE_PROVIDER=mock`，未新增依赖，未改状态机/`ConversationController`/`BrowserVoiceAdapter`/后端 S1—S8 与豆包协议错误分类**。
++- 新增 `frontend/src/api/http.ts::apiPost`（原生 fetch）；新增 `frontend/src/controllers/voice/`：`realtimeBridgeClient.ts`（令牌获取、WS 建连、首条 `session.start`、6 类上行、12 类下行解析基础、空闲超时 error+close 兼容、两类 `sessionId` 分离、幂等关闭）、`pcm-processor.worklet.ts`（AudioWorklet 重采样/mono/int16 小端/640 B 分帧纯逻辑与注册）、`audioWorklet.ts`（`?worker&url` 加载器）、`audioCapturePipeline.ts`（20 ms 单帧实时节奏派发、逐轨释放、并行异步失败清理 `startCaptureAndBridge`）。
++- 新增 `frontend/tests/fixtures/bridge-gate1-contract.json`（前后端共享 6 类上行/12 类下行契约夹具）、`frontend/tests/realtime-bridge-client.spec.ts`、`frontend/tests/audio-capture-pipeline.spec.ts`、`backend/tests/test_voice_bridge_gate1_protocol.py`（跨语言协议集成测试）。
++- 文档修正：`docs/API_SPEC.md` §5 空闲超时描述按 `bridge.py` 真实行为修正；`docs/T3-BATCH-03-PLAN.md` §0 第 3 项 `§D.6→§D.1`、§C.2 `§B.2.4→§B.2 第 4 项`，更新门一状态；同步 `docs/TASKS.md`、`docs/DECISIONS.md`。状态「待 ChatGPT 独立复审」，不自行宣布通过，不进入门二。
++
+ ## 阶段 3 T3-BATCH-03-PLAN-REVISION-02 六项技术裁决与三交付门规划修订（待复审）- 2026-12-30
+ - 依据 ChatGPT 对 `T3-BATCH-03-PLAN` 正式作出的六项技术裁决和「原六个子任务合并为三个交付门」的组织决定，修订 `docs/T3-BATCH-03-PLAN.md`，同步 `docs/DECISIONS.md`、`docs/TASKS.md`、`docs/CHANGELOG.md`。代码基线仍为私有 `weolaoshi/memoir-web` `382eb11`。**本轮只修订规划与决策/任务文档；未修改任何业务代码、测试代码、依赖或锁文件、运行配置；未调用真实豆包 API、未配置或上传真实 API Key、未开通付费服务、费用 0 元；未开始交付门一/二/三编码。**
+ - 六项裁决落档：①空闲超时以 `bridge.py` 真实行为为准（`error{VOICE_SESSION_IDLE_TIMEOUT, recoverable}` + WS close，不保证 `session.closed`），门一同步修正 `docs/API_SPEC.md` §5 且不改后端业务行为，前端兼容 `error` 与 close；②前端错误码以服务端 `category` 优先归一（`fatal → FATAL_FAILURE`、`recoverable`/`reconnect → RECOVERABLE_FAILURE`），复用现有 `CONVERSATION_ERROR_CODES` 与通俗中文文案，不向老人展示技术码、不改状态机状态/事件定义；③两类 `sessionId` 分离（`bridgeSessionId` = `vs_` 令牌绑定 ID、`upstreamSessionId` = `session.created.sessionId` 豆包上游 ID）；④暂停/恢复短暂停留原会话，停采集+停播+`session.pause`，恢复重新获取麦克风+`session.resume`，可配置 8 分钟保守上限（产品策略，非豆包官方精确失效时间，不假定 mute/unmute 无限期保活，暂停期间不持续录音），超限恢复重建令牌/WS/上游会话；⑤不改 `ConversationCloseTask` 全局默认 3000ms，仅 `ConversationView` 显式传 `remoteCloseTimeoutMs = 5000`，正常结束必须等真实 `session.closed`，超时如实 `remote_timeout`，不伪造确认与 `CLOSED`；⑥Q11 采用本地 VAD 连续帧/时长阈值及时触发 + 上游 `response.canceled` 确认的两步打断，第一步停播清队列派发 `USER_INTERRUPTED` 并发 `response.cancel`，收到 `response.canceled` 才派发 `INTERRUPT_CONFIRMED` 回 `listening`，超时如实进入可恢复错误，明确采集/转写归属（上行只取麦克风、转写只认服务端 `transcript.*`、打断期间迟到 `assistant.audio.delta` 丢弃）。
+diff --git a/docs/DECISIONS.md b/docs/DECISIONS.md
+index 9c6ea86..d2e31f4 100644
+--- a/docs/DECISIONS.md
++++ b/docs/DECISIONS.md
+@@ -242,6 +242,15 @@
+ 9. **三个交付门组织方式**（原六项子任务技术内容不删减，仅调整交付与复审组织）：门一「桥接与上行音频」= 原 `03-1 + 03-2`；门二「下行与完整交谈」= 原 `03-3 + 03-4`；门三「会话生命周期与完整测试」= 原 `03-5 + 03-6`。每门内部完成全部必要测试，不得因合并减少测试覆盖；每门完成后集中提交一次完整证据，等待 ChatGPT 独立代码复审通过后才能进入下一门，不得一次性全部编码完成后再交付。
+ 10. **真实联调授权边界**：三个交付门全部通过复审后，真实豆包 API 联调仍需用户单独授权；领取免费额度、在本机 `.env` 配置 `DOUBAO_API_KEY`、切换 `VOICE_PROVIDER=doubao`、费用确认均由用户本人操作或明确授权。状态：**待 ChatGPT 独立复审与用户正式授权**；三个交付门均未开始编码。
+ 
++## 2026-12-30 T3-BATCH-03 交付门一：桥接与上行音频实现（待复审）
++
++1. 依据：用户正式授权后按 `docs/T3-BATCH-03-PLAN.md` §C.1 实施门一；**未开始门二/门三，未调用真实豆包 API，未配置真实 API Key，未开通付费服务，费用 0 元，默认保持 `VOICE_PROVIDER=mock`**。
++2. 裁决 1 落实：`docs/API_SPEC.md` §5 空闲超时描述已按 `bridge.py::_finalize` 真实行为修正为 `error{VOICE_SESSION_IDLE_TIMEOUT, recoverable}` + `1000`、不发送 `session.closed`；前端 `RealtimeBridgeClient` 同时兼容 `error` 与 WebSocket close，不依赖 `session.closed`；后端业务行为零改动。
++3. 裁决 3 落实：`RealtimeBridgeClient` 分别保存 `bridgeSessionId`（`session.start.sessionId`，`vs_` 令牌绑定会话 ID）与 `upstreamSessionId`（`session.created.sessionId`，豆包上游会话 ID），禁止混用。
++4. 音频规格：AudioWorklet 将实际采样率重采样至 16 kHz、mono 降混、int16 小端编码、320 采样/20 ms/640 B 分帧；主线程 20 ms 定时器每拍最多派发 1 帧、绝不批量突发；`audio.append` 解码后 1—640 B，与 `bridge.py::decode_audio_frame` 一致。
++5. 并行异步失败清理：`startCaptureAndBridge` 统一编排麦克风授权、令牌获取、WebSocket 建连；麦克风成功+令牌失败、令牌成功+WS 建连/`session.start` 失败、异步授权中取消/离页均逐轨释放 MediaStreamTrack、关闭 AudioWorkletNode/AudioContext/WebSocket 并移除全部监听器；不伪造关闭确认。
++6. 文档同步：修正 `docs/T3-BATCH-03-PLAN.md` §0 第 3 项 `§D.6→§D.1`、§C.2 `§B.2.4→§B.2 第 4 项`，更新门一状态；更新 `docs/TASKS.md`、`docs/CHANGELOG.md`、`docs/API_SPEC.md` §5。状态：**待 ChatGPT 独立复审**；不自行宣布通过，不进入门二。
++
+ ## 仍待确认事项（截至 2026-12-30）
+ 
+ - 首次 Git 提交的时机与提交身份（`user.name` / `user.email`）—— 已于 2026-12-30 完成（仅本地仓库配置：`weolaoshi` / `107970873+weolaoshi@users.noreply.github.com`），首次提交 `23fa3ce`（271 文件，阶段 0—1 与 T3.1 准备）。
+diff --git a/docs/T3-BATCH-03-PLAN.md b/docs/T3-BATCH-03-PLAN.md
+index 2ff5cd5..3e79509 100644
+--- a/docs/T3-BATCH-03-PLAN.md
++++ b/docs/T3-BATCH-03-PLAN.md
+@@ -4,7 +4,7 @@
+ - 任务性质：**实施规划修订，不是编码任务**。本轮只修改规划及必要的项目决策/任务文档；未开始任何业务编码。
+ - 基线代码提交：私有仓库 `weolaoshi/memoir-web` `382eb11`（T3-batch-02-REVISION-01 修复后）；公开复审 `weolaoshi/memoir-review-deliveries/T3-batch-02-revision-01/`。
+ - 修订依据：ChatGPT 对 `T3-BATCH-03-PLAN` 正式作出的六项技术裁决（空闲超时、前端错误码归一、两类 `sessionId` 区分、暂停与恢复及 8 分钟保守上限、远端关闭超时 5000ms、Q11 本地 VAD 打断两步确认），以及将原六个子任务合并为**三个交付门**的组织决定。
+-- 状态：**待 ChatGPT 独立复审与用户正式授权**；三个交付门均未开始编码，不得一次性全部实现后交付。
++- 状态：**待 ChatGPT 独立复审与用户正式授权**；交付门一已按用户正式授权完成实现与测试、集中提交复审证据（待 ChatGPT 独立复审），交付门二、三未开始编码，不得一次性全部实现后交付。
+ 
+ ---
+ 
+@@ -14,7 +14,7 @@
+ |---|---|---|---|
+ | 1 | **空闲超时**：以 `backend/app/services/voice/bridge.py` 真实行为为准——发送 `error{VOICE_SESSION_IDLE_TIMEOUT, recoverable}` 后关闭 WebSocket，**不保证发送 `session.closed`**；修正 `docs/API_SPEC.md` 描述，不修改后端业务行为；前端必须同时兼容 `error` 与 WebSocket close，不依赖 `session.closed` | §B.1、§D.1、§D.7、§C 门一/门三、§G | 门一（协议解析与 `API_SPEC.md` 同步修正）+ 门三（生命周期测试验证） |
+ | 2 | **前端错误码归一**：以服务端 `category` 为优先依据（`fatal → FATAL_FAILURE`；`recoverable`/`reconnect → RECOVERABLE_FAILURE`）；已知后端码映射到现有 `CONVERSATION_ERROR_CODES` 及通俗中文文案；优先复用现有枚举，不为每个后端码新增一套枚举；不向老人展示技术错误码；不改状态机状态/事件定义 | §D.4、§C 门二、§E | 门二（归一实现与文案映射）+ 门三（全链路验证） |
+-| 3 | **两类 `sessionId` 区分**：`session.start.sessionId` 为 `vs_` 开头令牌绑定会话 ID；`session.created.sessionId` 为豆包上游会话 ID；前端适配器分别保存为 `bridgeSessionId` 与 `upstreamSessionId`，禁止混用 | §D.6、§C 门一/门三 | 门一（建立与存储）+ 门三（重建时分别管理） |
++| 3 | **两类 `sessionId` 区分**：`session.start.sessionId` 为 `vs_` 开头令牌绑定会话 ID；`session.created.sessionId` 为豆包上游会话 ID；前端适配器分别保存为 `bridgeSessionId` 与 `upstreamSessionId`，禁止混用 | §D.1、§C 门一/门三 | 门一（建立与存储）+ 门三（重建时分别管理） |
+ | 4 | **暂停与恢复**：短暂停留原会话；暂停停止麦克风采集与本地播放并发送 `session.pause`；恢复重新获取麦克风并发送 `session.resume`；设置**可配置的 8 分钟保守暂停上限**，超上限后恢复时重新签发令牌、创建新 WebSocket 与新上游会话；注明 8 分钟是本项目保守产品策略而非豆包官方精确失效时间；不得假定 mute/unmute 可无限期保活；暂停期间不得持续录音 | §D.5、§C 门三、§E | 门三 |
+ | 5 | **远端关闭超时**：不修改 `ConversationCloseTask` 全局默认值 3000ms；仅在 `ConversationView` 创建 `ConversationController` 时显式传入 `remoteCloseTimeoutMs = 5000`；正常结束必须等待真实 `session.closed`；超时如实记录 `remote_timeout`；不得伪造远端关闭确认，不得为进入 `ended` 伪造 `CLOSED` | §D.5、§C 门三、§E | 门二（页面接线预留参数）+ 门三（显式传参、超时与测试） |
+ | 6 | **Q11 AI 播报期间打断**：本地 VAD 及时触发，上游 `response.canceled` 确认完成；VAD 须设计连续音频帧/持续时间阈值，避免环境噪声与扬声器回声误触发；不得只等 `transcript.started` 才停播；不得把本地停播等同服务端已取消；超时未收到 `response.canceled` 不得假装进入 `listening`，如实进入可恢复错误状态；明确采集与转写归属 | §B.2、§D.4、§C 门二/门三、§E | 门二（VAD、两步确认、归属规则）+ 门三（超时与恢复测试） |
+@@ -136,6 +136,7 @@ sequenceDiagram
+ 
+ ### C.1 交付门一：桥接与上行音频
+ 
++- **状态（2026-12-30）**：**已实现，待 ChatGPT 独立复审**；仅实施门一，门二、门三未开始。
+ - **目标**：建立浏览器到后端的安全实时通道，并把真实麦克风音频转换为符合后端/豆包约束的 640 B 帧按实时节奏发送。
+ - **涉及文件**：
+   - 新增 `frontend/src/controllers/voice/realtimeBridgeClient.ts`（WS 客户端、令牌获取、6 类上行发送、12 类下行解析基础、关闭码与 `error` 处理、幂等 `close()`）；
+@@ -163,7 +164,7 @@ sequenceDiagram
+ - **接口与裁决落实**：
+   - 下行 24 kHz `pcm_s16le`：`assistant.audio.started/delta/done` → `AudioContext({sampleRate:24000})` 解码播放，`stopAndClear()` 立即停播并清空队列；
+   - 消息聚合：`transcript.delta` 累积 + `transcript.completed.text` 定稿（elder）；`assistant.text.delta` 累积 + `assistant.text.done.text` 定稿（assistant）。**`assistant.text.delta` 当前没有稳定 `itemId`/`responseId`，MVP 使用串行单缓冲、一次只聚合一轮 AI 回复，不扩展后端协议、不宣称支持并发精确归组**；
+-  - **裁决 6（VAD + 两步确认）**：见 §B.2；VAD 连续帧/持续时间阈值可配置，含噪声与回声门限；`response.canceled` 是 `INTERRUPT_CONFIRMED` 的唯一依据；超时进入 `recoverable_error`；采集/转写归属按 §B.2.4；
++  - **裁决 6（VAD + 两步确认）**：见 §B.2；VAD 连续帧/持续时间阈值可配置，含噪声与回声门限；`response.canceled` 是 `INTERRUPT_CONFIRMED` 的唯一依据；超时进入 `recoverable_error`；采集/转写归属按 §B.2 第 4 项；
+   - **裁决 2（错误码归一）**：以服务端 `category` 优先（`fatal → FATAL_FAILURE`；`recoverable`/`reconnect → RECOVERABLE_FAILURE`），已知后端码映射到现有 `CONVERSATION_ERROR_CODES` 与老人易懂中文文案，不展示技术码，不新增枚举；
+   - 事件翻译表（依据 `AdapterFactEvent` 实际约束）：`session.created` 仅记录 `upstreamSessionId`（`CONNECTED` 由 `connect()` resolve 触发）；`transcript.started` → `USER_INPUT_STARTED`；`transcript.completed` → `USER_INPUT_COMPLETED`；`assistant.audio.started` → `AI_AUDIO_STARTED`（可选先 `AI_RESPONSE_STARTED`）；`assistant.audio.done` → `AI_AUDIO_FINISHED`（`interrupted` 中不发）；`response.canceled` → `INTERRUPT_CONFIRMED`；`error`/异常关闭 → `RECOVERABLE_FAILURE`/`FATAL_FAILURE`；`session.closed` 供结束流程确认或直接按可恢复错误，**适配器不得直接发 `CLOSED`**（控制器独占）。
+ - **验收标准**：mock 模式从「开始讲述」到「正在听您讲」真实运行并展示 `（模拟转写）`/`（模拟回复）`；VAD 不被单帧噪声/AI 回声误触发；打断两步语义与超时如实报错；消息不重复、归属正确；错误码归一且无技术码外泄；状态机文件零改动。
+diff --git a/docs/TASKS.md b/docs/TASKS.md
+index 1a5fc8b..66ac961 100644
+--- a/docs/TASKS.md
++++ b/docs/TASKS.md
+@@ -36,7 +36,7 @@
+ - [ ] T3.2 设计浏览器—后端—豆包事件桥接。 —— 待 ChatGPT 复审（已合并入「批次二：真实通信链路」，2026-12-30 完成：后端 WS 端点 `/api/v1/voice/realtime`、豆包客户端、双向转发、生命周期/异常处理、短期会话授权、S1—S8、Mock 测试；报告 `docs/reports/REVIEW_REPORT_T3_BATCH_02_2026-12-30.md`）
+ - [ ] T3.3 服务端密钥配置。 —— 待 ChatGPT 复审（已合并入「批次二：真实通信链路」，2026-12-30 完成：`Settings.doubao_api_key` 为 `SecretStr`，`X-Api-Key` 仅后端发送；不进入前端/响应/日志；`requirements.txt` 锁定 `websockets==17.4`；`.env.example` 语音配置说明）
+ - [ ] T3-batch-02-REVISION-01 豆包客户端创建失败时的连接清理修复。 —— 待 ChatGPT 复审（2026-12-30 依据 ChatGPT 对 T3-batch-02 的独立复审阻断问题完成：`backend/app/services/voice/doubao_client.py` 将 `session.create` 阶段拆为 `_create_session()`，`open()` 统一对 `DoubaoClientError` / 超时 / `ProtocolError` / `ConnectionClosed` / 未预期异常执行幂等清理，新增 `_abort_quietly()` 防止清理异常覆盖原始异常；修复 `session.created` 缺 session ID、创建阶段收到 `session.closed` 以及发送失败等未清理 WebSocket 的问题；保留原始异常类型与错误码、不发送 `session.close`、不伪造 `session.closed`，不影响正常创建与关闭；新增 11 例测试（A—D），`test_doubao_client.py` 22 passed、后端全量 93 passed，修复前基线 4 个针对性新测试失败、修复后全通过；报告 `docs/reports/REVIEW_REPORT_T3_BATCH_02_REVISION_01_2026-12-30.md`，交付 GitHub 公开仓库 `T3-batch-02-revision-01/`；未改 `doubao_protocol.py` / `classify_error()` / 状态机 / `ConversationController` / `BrowserVoiceAdapter` / `session_auth.py` / S1—S8，未调用真实豆包 API、费用 0 元、未开始批次三）
+-- [ ] T3-BATCH-03 交付门一：桥接与上行音频（合并原 03-1 + 03-2）。 —— 未开始 / 待 ChatGPT 复审规划与用户正式授权（2026-12-30 `T3-BATCH-03-PLAN-REVISION-02` 已按六项正式裁决修订规划并落档；门一范围：WebSocket 桥接客户端、令牌获取、上下行协议解析基础、浏览器音频采集、AudioWorklet、重采样、int16 PCM 编码、640 B 分帧与实时节奏发送、单测与集成测试、同步修正 `docs/API_SPEC.md` §5 空闲超时描述；落实裁决 1 空闲超时 error+close 兼容与裁决 3 两类 `sessionId` 分离；依据 `docs/T3-BATCH-03-PLAN.md` §C.1；**未编码**）
++- [ ] T3-BATCH-03 交付门一：桥接与上行音频（合并原 03-1 + 03-2）。 —— 待 ChatGPT 独立复审（2026-12-30 已获用户正式授权并完成门一实现与全部测试；新增 `apiPost`、`realtimeBridgeClient.ts`、`audioWorklet.ts`、`pcm-processor.worklet.ts`、`audioCapturePipeline.ts` 与共享协议契约夹具及前后端集成测试；落实空闲超时 error+close 兼容与两类 `sessionId` 分离、16 kHz/mono/int16 小端/640 B 实时节奏发送、多环节并行失败清理；修正 `docs/API_SPEC.md` §5 与规划两处交叉引用；未调用真实 API、费用 0 元，未进入门二/门三）（2026-12-30 `T3-BATCH-03-PLAN-REVISION-02` 已按六项正式裁决修订规划并落档；门一范围：WebSocket 桥接客户端、令牌获取、上下行协议解析基础、浏览器音频采集、AudioWorklet、重采样、int16 PCM 编码、640 B 分帧与实时节奏发送、单测与集成测试、同步修正 `docs/API_SPEC.md` §5 空闲超时描述；落实裁决 1 空闲超时 error+close 兼容与裁决 3 两类 `sessionId` 分离；依据 `docs/T3-BATCH-03-PLAN.md` §C.1；**未编码**）
+ - [ ] T3-BATCH-03 交付门二：下行与完整交谈（合并原 03-3 + 03-4）。 —— 未开始 / 待交付门一复审通过及用户授权（门二范围：下行 24 kHz PCM 解码播放队列、立即停播与清空队列、用户转写与 AI 回复消息串行聚合、本地 VAD 打断与 `response.cancel`/`response.canceled` 两步确认、`RealtimeVoiceAdapter`、`ConversationController` 与 `ConversationView` 接线、错误码 `category` 归一、单测与集成测试；落实裁决 2、5 预留、6；依据 `docs/T3-BATCH-03-PLAN.md` §C.2；**未编码**）
+ - [ ] T3-BATCH-03 交付门三：会话生命周期与完整测试（合并原 03-5 + 03-6）。 —— 未开始 / 待交付门二复审通过及用户授权（门三范围：暂停/恢复与可配置 8 分钟保守上限、超限新会话重建、结束与真实 `session.closed` 确认、页面级 `remoteCloseTimeoutMs = 5000`、断线人工点击重试、全部音频/WS/AudioContext/定时器资源释放、切后台/离页/销毁处理、Mock 模式全链路自动化测试、真实豆包联调准备清单；落实裁决 4、5 与裁决 1/6 的生命周期验证；依据 `docs/T3-BATCH-03-PLAN.md` §C.3；**未编码**）
+ - [ ] T3.4 双向音频与实时文字。 —— 未开始（技术内容已纳入上述 T3-BATCH-03 三个交付门，按门推进，不另行单独实施）
+@@ -55,7 +55,7 @@
+ - [ ] T5.3 Word/PDF 导出。
+ - [ ] T5.4 打印版式和备份恢复。
+ 
+-当前只允许执行已明确授权的任务（截至 2026-12-30 已授权并完成 T1.1（含 UI 修订）、T1.2、T1.3.1 初版及决策落档修订、T1.3.2 本地交互及 T1.3.2-3、T1.3.2-5 审核意见修订、T1.3.3-1 浏览器真实麦克风适配器及 T1.3.3-3 异步授权生命周期缺陷修订、T1.3.4 交谈页文字展示基础能力及 T1.3.4-REVISION-01 移除生产环境测试夹具路由、T3.1 豆包全双工实时语音接入技术核实与实施准备、T3.1-REVISION-01 复审意见修订、T3.1-REVISION-02 错误分类最终修正、T3 批次二「真实通信链路（合并原 T3.2 + T3.3）」；T3-batch-02-REVISION-01 豆包客户端创建失败时的连接清理修复；`T3-BATCH-03-PLAN-REVISION-02` 六项技术裁决与三交付门实施规划修订；批次三三个交付门的编码（桥接与上行音频、下行与完整交谈、会话生命周期与完整测试，含浏览器采集/播放/`RealtimeVoiceAdapter`/控制器与页面接线/真实联调）、T3.6 与 T1.4/T1.5 及其他任务未授权，须经 ChatGPT 独立复审与用户正式授权后另行启动）。
++当前只允许执行已明确授权的任务（截至 2026-12-30 已授权并完成 T1.1（含 UI 修订）、T1.2、T1.3.1 初版及决策落档修订、T1.3.2 本地交互及 T1.3.2-3、T1.3.2-5 审核意见修订、T1.3.3-1 浏览器真实麦克风适配器及 T1.3.3-3 异步授权生命周期缺陷修订、T1.3.4 交谈页文字展示基础能力及 T1.3.4-REVISION-01 移除生产环境测试夹具路由、T3.1 豆包全双工实时语音接入技术核实与实施准备、T3.1-REVISION-01 复审意见修订、T3.1-REVISION-02 错误分类最终修正、T3 批次二「真实通信链路（合并原 T3.2 + T3.3）」；T3-batch-02-REVISION-01 豆包客户端创建失败时的连接清理修复；`T3-BATCH-03-PLAN-REVISION-02` 六项技术裁决与三交付门实施规划修订、`T3-BATCH-03` 交付门一（桥接与上行音频，已获用户正式授权实现并待 ChatGPT 独立复审）；交付门二、交付门三的编码（下行与完整交谈、会话生命周期与完整测试，含播放/VAD/`RealtimeVoiceAdapter`/控制器与页面接线/真实联调）、T3.6 与 T1.4/T1.5 及其他任务未授权，须经 ChatGPT 独立复审与用户正式授权后另行启动）。
+ 
+ > 2026-12-29：T0.1—T0.3 已提交，状态「待审核」，等待 ChatGPT 审核后再进入 T0.4。
+ 
+diff --git a/docs/reports/T3_BATCH_03_GATE_1_COMMAND_OUTPUT.txt b/docs/reports/T3_BATCH_03_GATE_1_COMMAND_OUTPUT.txt
+new file mode 100644
+index 0000000..e39e7e7
+--- /dev/null
++++ b/docs/reports/T3_BATCH_03_GATE_1_COMMAND_OUTPUT.txt
+@@ -0,0 +1,74 @@
++=== 1. FRONTEND TYPE-CHECK ===
++$ cd frontend && npm run type-check
++
++> memoir-frontend@0.1.0 type-check
++> vue-tsc --noEmit
++
++EXIT=0
++
++=== 2. FRONTEND VITEST (FULL) ===
++$ cd frontend && npx vitest run
++
++[1m[30m[46m RUN [49m[39m[22m [36mv5.1.2 [39m[90mZ:/老人个人回忆录工具/memoir-web/frontend[39m
++
++ [32m✓[39m tests/conversation-state-machine.spec.ts [2m([22m[2m33 tests[22m[2m)[22m[32m 35[2mms[22m[39m
++ [32m✓[39m tests/conversation-messages.spec.ts [2m([22m[2m6 tests[22m[2m)[22m[32m 58[2mms[22m[39m
++ [32m✓[39m tests/browser-voice-adapter.spec.ts [2m([22m[2m31 tests[22m[2m)[22m[33m 813[2mms[22m[39m
++ [32m✓[39m tests/conversation-controller.spec.ts [2m([22m[2m44 tests[22m[2m)[22m[33m 1190[2mms[22m[39m
++ [32m✓[39m tests/app.spec.ts [2m([22m[2m1 test[22m[2m)[22m[32m 183[2mms[22m[39m
++ [32m✓[39m tests/pages.spec.ts [2m([22m[2m3 tests[22m[2m)[22m[33m 626[2mms[22m[39m
++   [32m✓[39m T1.1 / T1.3.2 pages [2m(3)[22m
++     [33m[2m✓[22m[39m conversation page starts in ready state with the start button and no mock dialogue[32m 300[2mms[22m[39m
++ [32m✓[39m tests/conversation-page.spec.ts [2m([22m[2m22 tests[22m[2m)[22m[33m 542[2mms[22m[39m
++ [32m✓[39m tests/http.spec.ts [2m([22m[2m4 tests[22m[2m)[22m[32m 12[2mms[22m[39m
++ [32m✓[39m tests/realtime-bridge-client.spec.ts [2m([22m[2m16 tests[22m[2m)[22m[32m 22[2mms[22m[39m
++ [32m✓[39m tests/audio-capture-pipeline.spec.ts [2m([22m[2m11 tests[22m[2m)[22m[32m 29[2mms[22m[39m
++ [32m✓[39m tests/story-list.spec.ts [2m([22m[2m2 tests[22m[2m)[22m[32m 33[2mms[22m[39m
++
++[2m Test Files [22m [1m[32m11 passed[39m[22m[90m (11)[39m
++[2m      Tests [22m [1m[32m173 passed[39m[22m[90m (173)[39m
++[2m   Start at [22m 14:12:04
++[2m   Duration [22m 58.98s[2m (environment 95%, import 2%, transform 1%, tests 1%)[22m
++
++[2mEnvironment [22m [33mjsdom was created 11 times[39m[2m · 317.85s total, 95% of tracked time[22m
++[2m            [22m [2mcreate it once per worker with [22m[33mpool: 'vmThreads'[39m[2m (keeps per-file isolation) or [22m[33misolate: false[39m[2m (shares it across files)[22m
++[2m            [22m [2mlearn more: https://vitest.dev/guide/improving-performance#test-environments[22m
++
++EXIT=0
++
++=== 3. FRONTEND BUILD ===
++$ cd frontend && npm run build
++
++> memoir-frontend@0.1.0 build
++> vue-tsc --noEmit && vite build
++
++[36mvite v8.4.6 [32mbuilding client environment for production...[36m[39m
++transforming...
++✓ 77 modules transformed.
++rendering chunks...
++computing gzip size...
++dist/index.html                              0.42 kB │ gzip:  0.30 kB
++dist/assets/copy-D32gR2Xo.css                0.15 kB │ gzip:  0.14 kB
++dist/assets/CaregiverHomeView-VPZE2Dlu.css   0.17 kB │ gzip:  0.14 kB
++dist/assets/PageHeader-CVnwrOdJ.css          0.55 kB │ gzip:  0.29 kB
++dist/assets/StoriesView-xh3WOFP5.css         1.17 kB │ gzip:  0.44 kB
++dist/assets/ElderHomeView-h8r1gCRM.css       1.63 kB │ gzip:  0.53 kB
++dist/assets/index-CUmvt5sM.css               1.92 kB │ gzip:  0.88 kB
++dist/assets/ConversationView-C1EGBVPH.css    5.26 kB │ gzip:  1.18 kB
++dist/assets/CaregiverHomeView-BhE46s1C.js    0.51 kB │ gzip:  0.34 kB
++dist/assets/PageHeader-CTJ3oROO.js           0.81 kB │ gzip:  0.54 kB
++dist/assets/ElderHomeView-CerSAQNB.js        1.30 kB │ gzip:  0.67 kB
++dist/assets/StoriesView-CmtYM8Ul.js          2.01 kB │ gzip:  0.95 kB
++dist/assets/copy-2ixHamtJ.js                 2.75 kB │ gzip:  1.40 kB
++dist/assets/ConversationView-BlTHiiT_.js    21.93 kB │ gzip:  6.45 kB
++dist/assets/index-hzz8VTUV.js               92.22 kB │ gzip: 35.63 kB
++
++[32m✓ built in 1.44s[39m
++EXIT=0
++
++=== 4. BACKEND PYTEST (FULL REGRESSION) ===
++$ cd backend && .venv/Scripts/python.exe -m pytest -q
++........................................................................ [ 75%]
++........................                                                 [100%]
++96 passed in 11.80s
++EXIT=0
+diff --git a/frontend/src/api/http.ts b/frontend/src/api/http.ts
+index 1557141..38b691e 100644
+--- a/frontend/src/api/http.ts
++++ b/frontend/src/api/http.ts
+@@ -32,3 +32,32 @@ export async function apiGet<T>(path: string): Promise<T> {
+   }
+   return (await response.json()) as T
+ }
++
++/**
++ * 极简 POST 封装（仅原生 fetch，不引入 Axios 等未批准依赖）。
++ * 用于语音短期会话令牌签发等轻量 JSON 请求；错误不暴露服务端内部细节。
++ */
++export async function apiPost<T>(
++  path: string,
++  body?: unknown,
++  signal?: AbortSignal,
++): Promise<T> {
++  let response: Response
++  try {
++    response = await fetch(buildUrl(path), {
++      method: 'POST',
++      headers: {
++        Accept: 'application/json',
++        ...(body === undefined ? {} : { 'Content-Type': 'application/json' }),
++      },
++      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
++      ...(signal ? { signal } : {}),
++    })
++  } catch {
++    throw new ApiError('暂时没有连上，请检查网络后重试', 0)
++  }
++  if (!response.ok) {
++    throw new ApiError(`请求失败（HTTP ${response.status}）`, response.status)
++  }
++  return (await response.json()) as T
++}
+diff --git a/frontend/src/controllers/voice/audioCapturePipeline.ts b/frontend/src/controllers/voice/audioCapturePipeline.ts
+new file mode 100644
+index 0000000..9865e69
+--- /dev/null
++++ b/frontend/src/controllers/voice/audioCapturePipeline.ts
+@@ -0,0 +1,282 @@
++/**
++ * 浏览器麦克风采集与 16 kHz / 20 ms / 640 B PCM 实时发送管线（T3-BATCH-03 交付门一）。
++ *
++ * - 复用 `BrowserVoiceAdapter` 的既有设计原则（只在 start 时申请权限、逐轨释放、异步竞态保护），
++ *   但不修改 `BrowserVoiceAdapter` 本身；
++ * - AudioWorklet 负责实际采样率重采样、mono 降混与 int16 小端编码；
++ * - 主线程按 20 ms 定时节奏每次最多派发 1 帧 640 B，绝不批量突发发送；
++ * - `startCaptureAndBridge` 统一编排麦克风授权、令牌获取与 WebSocket 建连三个并行异步环节，
++ *   任一环节失败或取消/离页时清理全部资源，不留仍在录音的 MediaStreamTrack。
++ */
++import { DEFAULT_PCM_WORKLET_URL, loadPcmWorklet, PCM_WORKLET_PROCESSOR_NAME } from './audioWorklet'
++import { PCM_INPUT_FRAME_BYTES, PCM_INPUT_FRAME_MS } from './pcm-processor.worklet'
++import { RealtimeBridgeClient, RealtimeBridgeError, type RealtimeBridgeConnectResult } from './realtimeBridgeClient'
++
++export interface AudioCapturePipelineOptions {
++  readonly getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>
++  readonly createAudioContext?: () => AudioContext
++  readonly workletModuleUrl?: string
++  readonly frameIntervalMs?: number
++  readonly maxBufferedFrames?: number
++  readonly onFrame: (pcm: Uint8Array) => void | Promise<void>
++  readonly onError?: (error: Error) => void
++}
++
++export interface AudioCaptureStatus {
++  readonly running: boolean
++  readonly capturedFrames: number
++}
++
++interface WorkletPortLike {
++  onmessage: ((event: MessageEvent) => void) | null
++  close?: () => void
++}
++
++interface AudioWorkletNodeLike {
++  readonly port: WorkletPortLike
++  connect(destination: AudioNode): void
++  disconnect(): void
++}
++
++interface MediaStreamAudioSourceLike {
++  connect(destination: AudioNode): void
++  disconnect(): void
++}
++
++interface AudioContextLike {
++  readonly audioWorklet?: { addModule(url: string): Promise<void> }
++  createMediaStreamSource(stream: MediaStream): MediaStreamAudioSourceLike
++  createAudioWorkletNode(
++    name: string,
++    options?: { numberOfInputs?: number; numberOfOutputs?: number; processorOptions?: unknown },
++  ): AudioWorkletNodeLike
++  close(): Promise<void>
++}
++
++export class AudioCapturePipeline {
++  private readonly options: AudioCapturePipelineOptions
++  private readonly frameIntervalMs: number
++  private readonly maxBufferedFrames: number
++  private stream: MediaStream | null = null
++  private context: AudioContextLike | null = null
++  private source: MediaStreamAudioSourceLike | null = null
++  private node: AudioWorkletNodeLike | null = null
++  private timer: ReturnType<typeof setInterval> | null = null
++  private pendingBytes = new Uint8Array(0)
++  private sending = false
++  private running = false
++  private requestToken = 0
++  private capturedFrames = 0
++
++  constructor(options: AudioCapturePipelineOptions) {
++    this.options = options
++    this.frameIntervalMs = options.frameIntervalMs ?? PCM_INPUT_FRAME_MS
++    this.maxBufferedFrames = options.maxBufferedFrames ?? 3
++  }
++
++  get status(): AudioCaptureStatus {
++    return { running: this.running, capturedFrames: this.capturedFrames }
++  }
++
++  /** 并行异步授权竞态保护：迟到的 MediaStream 立即逐轨释放，不留录音轨。 */
++  async start(signal?: AbortSignal): Promise<void> {
++    const token = ++this.requestToken
++    if (signal?.aborted) {
++      throw new RealtimeBridgeError('VOICE_CAPTURE_ABORTED', 'recoverable', '麦克风采集已取消')
++    }
++    const secure = typeof globalThis.isSecureContext === 'boolean' ? globalThis.isSecureContext : true
++    if (!secure) {
++      throw new RealtimeBridgeError('INSECURE_CONTEXT', 'fatal', '当前页面不支持安全语音连接')
++    }
++    const mediaDevices = typeof navigator === 'undefined' ? undefined : navigator.mediaDevices
++    const getUserMedia = this.options.getUserMedia ?? (
++      mediaDevices && typeof mediaDevices.getUserMedia === 'function'
++        ? (constraints: MediaStreamConstraints) => mediaDevices.getUserMedia(constraints)
++        : null
++    )
++    if (!getUserMedia) {
++      throw new RealtimeBridgeError('MIC_UNSUPPORTED', 'fatal', '当前浏览器不支持麦克风采集')
++    }
++    let stream: MediaStream
++    try {
++      stream = await getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } })
++    } catch {
++      throw new RealtimeBridgeError('MIC_PERMISSION_DENIED', 'fatal', '无法使用麦克风')
++    }
++
++    // 异步授权期间已取消、已停止或已有更新的请求：立即释放迟到流
++    if (token !== this.requestToken || signal?.aborted || this.running) {
++      releaseTracks(stream)
++      if (signal?.aborted || token !== this.requestToken) {
++        throw new RealtimeBridgeError('VOICE_CAPTURE_ABORTED', 'recoverable', '麦克风采集已取消')
++      }
++      return
++    }
++
++    try {
++      const AudioContextCtor = this.options.createAudioContext ?? (() => new AudioContext())
++      const context = AudioContextCtor() as unknown as AudioContextLike
++      this.context = context
++      await loadPcmWorklet(context, this.options.workletModuleUrl ?? DEFAULT_PCM_WORKLET_URL)
++      if (token !== this.requestToken || signal?.aborted) {
++        releaseTracks(stream)
++        await closeContext(context)
++        this.context = null
++        throw new RealtimeBridgeError('VOICE_CAPTURE_ABORTED', 'recoverable', '麦克风采集已取消')
++      }
++
++      const source = context.createMediaStreamSource(stream)
++      const node = context.createAudioWorkletNode(PCM_WORKLET_PROCESSOR_NAME, {
++        numberOfInputs: 1,
++        numberOfOutputs: 0,
++        processorOptions: { targetSampleRate: 16000 },
++      })
++      this.stream = stream
++      this.source = source
++      this.node = node
++      node.port.onmessage = (event: MessageEvent) => this.handleWorkletMessage(event.data)
++      source.connect(node as unknown as AudioNode)
++      this.running = true
++      this.startTimer()
++    } catch (error) {
++      releaseTracks(stream)
++      await this.releaseResources()
++      if (error instanceof RealtimeBridgeError) throw error
++      throw new RealtimeBridgeError('AUDIO_WORKLET_UNAVAILABLE', 'fatal', '音频处理模块不可用')
++    }
++  }
++
++  /** 暂停采集：立即停止帧派发并断开 worklet 节点，之后零帧产出。 */
++  pause(): void {
++    this.running = false
++    this.stopTimer()
++    this.pendingBytes = new Uint8Array(0)
++    if (this.node) {
++      this.node.port.onmessage = null
++      this.node.port.close?.()
++      try {
++        this.node.disconnect()
++      } catch {
++        // 忽略重复断开
++      }
++      this.node = null
++    }
++    if (this.source) {
++      try {
++        this.source.disconnect()
++      } catch {
++        // 忽略重复断开
++      }
++      this.source = null
++    }
++  }
++
++  /** 完全释放：音轨、AudioWorkletNode、AudioContext、定时器与监听器，幂等。 */
++  async stop(): Promise<void> {
++    this.requestToken += 1
++    this.pause()
++    await this.releaseResources()
++  }
++
++  private startTimer(): void {
++    this.stopTimer()
++    this.timer = setInterval(() => {
++      void this.flushOneFrame()
++    }, this.frameIntervalMs)
++  }
++
++  private stopTimer(): void {
++    if (this.timer !== null) {
++      clearInterval(this.timer)
++      this.timer = null
++    }
++  }
++
++  private handleWorkletMessage(data: unknown): void {
++    if (!this.running || !data || typeof data !== 'object') return
++    const pcm = (data as { pcm?: unknown }).pcm
++    if (!(pcm instanceof ArrayBuffer)) return
++    const incoming = new Uint8Array(pcm)
++    if (incoming.length === 0) return
++
++    const merged = new Uint8Array(this.pendingBytes.length + incoming.length)
++    merged.set(this.pendingBytes, 0)
++    merged.set(incoming, this.pendingBytes.length)
++    const maxBytes = PCM_INPUT_FRAME_BYTES * this.maxBufferedFrames
++    this.pendingBytes = merged.length > maxBytes ? merged.subarray(merged.length - maxBytes) : merged
++  }
++
++  /** 每个 20 ms 节拍最多派发 1 帧，超出缓冲直接丢弃，绝不批量突发。 */
++  private async flushOneFrame(): Promise<void> {
++    if (!this.running || this.sending || this.pendingBytes.length < PCM_INPUT_FRAME_BYTES) return
++    const frame = this.pendingBytes.slice(0, PCM_INPUT_FRAME_BYTES)
++    this.pendingBytes = this.pendingBytes.slice(PCM_INPUT_FRAME_BYTES)
++    this.sending = true
++    try {
++      await this.options.onFrame(frame)
++      this.capturedFrames += 1
++    } catch (error) {
++      this.options.onError?.(error instanceof Error ? error : new Error(String(error)))
++    } finally {
++      this.sending = false
++    }
++  }
++
++  private async releaseResources(): Promise<void> {
++    if (this.stream) {
++      releaseTracks(this.stream)
++      this.stream = null
++    }
++    const context = this.context
++    this.context = null
++    if (context) {
++      await closeContext(context)
++    }
++  }
++}
++
++function releaseTracks(stream: MediaStream): void {
++  for (const track of stream.getTracks()) {
++    try {
++      track.stop()
++    } catch {
++      // 逐轨容错释放，不伪造成功
++    }
++  }
++}
++
++async function closeContext(context: AudioContextLike): Promise<void> {
++  try {
++    await context.close()
++  } catch {
++    // 忽略已关闭 AudioContext 的异常
++  }
++}
++
++/**
++ * 并行编排「麦克风采集 + 令牌获取 + WebSocket 建连」。
++ * 任一环节失败或 signal 取消/离页：立即清理麦克风、AudioContext、Worklet、WebSocket 与监听器。
++ */
++export async function startCaptureAndBridge(options: {
++  pipeline: AudioCapturePipeline
++  client: RealtimeBridgeClient
++  signal?: AbortSignal
++}): Promise<RealtimeBridgeConnectResult> {
++  const controller = new AbortController()
++  const onAbort = () => controller.abort()
++  options.signal?.addEventListener('abort', onAbort, { once: true })
++  try {
++    const [, result] = await Promise.all([
++      options.pipeline.start(controller.signal),
++      options.client.connect(controller.signal),
++    ])
++    return result
++  } catch (error) {
++    controller.abort()
++    await options.pipeline.stop()
++    options.client.close()
++    throw error
++  } finally {
++    options.signal?.removeEventListener('abort', onAbort)
++  }
++}
+diff --git a/frontend/src/controllers/voice/audioWorklet.ts b/frontend/src/controllers/voice/audioWorklet.ts
+new file mode 100644
+index 0000000..c52223e
+--- /dev/null
++++ b/frontend/src/controllers/voice/audioWorklet.ts
+@@ -0,0 +1,33 @@
++/**
++ * AudioWorklet 模块加载器（T3-BATCH-03 交付门一）。
++ *
++ * `?worker&url` 由 Vite 将 PCM 处理器 TypeScript 编译为独立 worklet 资源 URL，
++ * 开发服务器与生产构建均可用；AudioWorklet 不可用时如实抛出，不做静默降级。
++ */
++import workletModuleUrl from './pcm-processor.worklet.ts?worker&url'
++
++import { PCM_WORKLET_PROCESSOR_NAME } from './pcm-processor.worklet'
++
++export const DEFAULT_PCM_WORKLET_URL: string = workletModuleUrl
++
++export interface AudioWorkletHost {
++  readonly audioWorklet?: {
++    addModule(moduleURL: string): Promise<void>
++  }
++}
++
++export function resolvePcmWorkletUrl(): string {
++  return DEFAULT_PCM_WORKLET_URL
++}
++
++export async function loadPcmWorklet(
++  context: AudioWorkletHost,
++  moduleUrl: string = DEFAULT_PCM_WORKLET_URL,
++): Promise<void> {
++  if (!context.audioWorklet || typeof context.audioWorklet.addModule !== 'function') {
++    throw new Error('AudioWorklet is unavailable')
++  }
++  await context.audioWorklet.addModule(moduleUrl)
++}
++
++export { PCM_WORKLET_PROCESSOR_NAME }
+diff --git a/frontend/src/controllers/voice/pcm-processor.worklet.ts b/frontend/src/controllers/voice/pcm-processor.worklet.ts
+new file mode 100644
+index 0000000..258d2b8
+--- /dev/null
++++ b/frontend/src/controllers/voice/pcm-processor.worklet.ts
+@@ -0,0 +1,163 @@
++/**
++ * AudioWorklet PCM 处理器与纯函数重采样/编码核心（T3-BATCH-03 交付门一）。
++ *
++ * - 输入：浏览器 getUserMedia 实际采样率（常见 44.1 kHz / 48 kHz）、多声道 Float32；
++ * - 输出：16 kHz / mono / int16 小端 / 20 ms 320 采样 = 640 字节 PCM 帧；
++ * - 纯逻辑 `PcmResampler` 可在 jsdom 单元测试中直接验证，不依赖 AudioWorkletGlobalScope；
++ * - 本文件在 AudioWorklet 模块上下文中执行时自动注册 `memoir-pcm-processor`。
++ *
++ * 注意：本文件不包含任何网络请求、不记录音频内容、不改变已通过复审的状态机与浏览器麦克风适配器。
++ */
++
++export const PCM_TARGET_SAMPLE_RATE = 16000
++export const PCM_INPUT_FRAME_MS = 20
++export const PCM_INPUT_FRAME_SAMPLES = (PCM_TARGET_SAMPLE_RATE * PCM_INPUT_FRAME_MS) / 1000 // 320
++export const PCM_INPUT_FRAME_BYTES = PCM_INPUT_FRAME_SAMPLES * 2 // 640
++export const PCM_WORKLET_PROCESSOR_NAME = 'memoir-pcm-processor'
++
++/**
++ * 有状态线性插值重采样器：跨 AudioWorklet 块保持相位连续，避免块边界咔哒声。
++ */
++export class PcmResampler {
++  private readonly sourceRate: number
++  private readonly targetRate: number
++  private readonly sourceSamples: number[] = []
++  private baseIndex = 0
++  private nextOutputIndex = 0
++
++  constructor(sourceRate: number, targetRate: number = PCM_TARGET_SAMPLE_RATE) {
++    if (!Number.isFinite(sourceRate) || sourceRate <= 0) {
++      throw new Error('invalid source sample rate')
++    }
++    if (!Number.isFinite(targetRate) || targetRate <= 0) {
++      throw new Error('invalid target sample rate')
++    }
++    this.sourceRate = sourceRate
++    this.targetRate = targetRate
++  }
++
++  /** 输入单声道 Float32 采样块，返回按 targetRate 重采样后的连续输出块。 */
++  pushMono(input: Float32Array): Float32Array {
++    for (let i = 0; i < input.length; i += 1) {
++      this.sourceSamples.push(Number.isFinite(input[i]) ? input[i] : 0)
++    }
++    const ratio = this.sourceRate / this.targetRate
++    const output: number[] = []
++
++    while (true) {
++      const sourcePosition = this.nextOutputIndex * ratio
++      const leftIndex = Math.floor(sourcePosition)
++      if (leftIndex + 1 >= this.baseIndex + this.sourceSamples.length) break
++      const left = this.sourceSamples[leftIndex - this.baseIndex]
++      const right = this.sourceSamples[leftIndex + 1 - this.baseIndex]
++      const fraction = sourcePosition - leftIndex
++      output.push(left + (right - left) * fraction)
++      this.nextOutputIndex += 1
++    }
++
++    // 丢弃已不再需要的最早源采样，保持缓冲有界
++    const keepFrom = Math.max(0, Math.floor((this.nextOutputIndex * ratio) - 2))
++    const drop = keepFrom - this.baseIndex
++    if (drop > 0) {
++      this.sourceSamples.splice(0, drop)
++      this.baseIndex = keepFrom
++    }
++    return Float32Array.from(output)
++  }
++
++  /** 把 Float32 采样编码为 int16 小端字节；超界截断到 [-1, 1]。 */
++  static encodeInt16LE(samples: Float32Array): Uint8Array {
++    const bytes = new Uint8Array(samples.length * 2)
++    const view = new DataView(bytes.buffer)
++    for (let i = 0; i < samples.length; i += 1) {
++      const value = Number.isFinite(samples[i]) ? samples[i] : 0
++      const clamped = Math.max(-1, Math.min(1, value))
++      const int16 = Math.round(clamped < 0 ? clamped * 32768 : clamped * 32767)
++      view.setInt16(i * 2, int16, true)
++    }
++    return bytes
++  }
++}
++
++/** 多声道 Float32 输入降为单声道（各声道算术平均）。 */
++export function downmixToMono(input: readonly Float32Array[]): Float32Array {
++  if (input.length === 0) return new Float32Array(0)
++  const length = input[0].length
++  const mono = new Float32Array(length)
++  for (let channel = 0; channel < input.length; channel += 1) {
++    const data = input[channel]
++    if (!data) continue
++    for (let i = 0; i < length; i += 1) {
++      mono[i] += Number.isFinite(data[i]) ? data[i] : 0
++    }
++  }
++  for (let i = 0; i < length; i += 1) {
++    mono[i] /= input.length
++  }
++  return mono
++}
++
++export interface WorkletPortLike {
++  postMessage(message: unknown, transfer?: Transferable[]): void
++  onmessage: ((event: MessageEvent) => void) | null
++  close(): void
++}
++
++export interface WorkletProcessorBase {
++  readonly port: WorkletPortLike
++  process(inputs: Float32Array[][]): boolean
++}
++
++export interface WorkletGlobalScopeLike {
++  sampleRate?: number
++  registerProcessor?: (name: string, processorCtor: new (options?: unknown) => WorkletProcessorBase) => void
++  AudioWorkletProcessor?: new () => WorkletProcessorBase
++}
++
++/** 生成 AudioWorkletProcessor 子类；在普通主线程/测试环境下不依赖 AudioWorkletGlobalScope。 */
++export function createPcmWorkletProcessorClass(scope: WorkletGlobalScopeLike): new (options?: unknown) => WorkletProcessorBase {
++  const Base = scope.AudioWorkletProcessor
++  if (!Base) {
++    throw new Error('AudioWorkletProcessor is unavailable')
++  }
++  const sourceRate = scope.sampleRate
++  if (typeof sourceRate !== 'number' || sourceRate <= 0) {
++    throw new Error('AudioWorklet sampleRate is unavailable')
++  }
++  const fixedSourceRate: number = sourceRate
++
++  return class MemoirPcmProcessor extends Base {
++    private readonly _resampler: PcmResampler
++    private readonly _frameSamples: number[] = []
++
++    constructor(options?: unknown) {
++      super()
++      const processorOptions = (options as { processorOptions?: { targetSampleRate?: number } } | undefined)?.processorOptions
++      const targetRate = processorOptions?.targetSampleRate ?? PCM_TARGET_SAMPLE_RATE
++      this._resampler = new PcmResampler(fixedSourceRate, targetRate)
++    }
++
++    process(inputs: Float32Array[][]): boolean {
++      const firstInput = inputs[0]
++      if (!firstInput || firstInput.length === 0) return true
++      const resampled = this._resampler.pushMono(downmixToMono(firstInput))
++      for (let i = 0; i < resampled.length; i += 1) {
++        this._frameSamples.push(resampled[i])
++        if (this._frameSamples.length >= PCM_INPUT_FRAME_SAMPLES) {
++          const frame = Float32Array.from(this._frameSamples.splice(0, PCM_INPUT_FRAME_SAMPLES))
++          const pcm = PcmResampler.encodeInt16LE(frame)
++          this.port.postMessage({ type: 'pcm', pcm: pcm.buffer }, [pcm.buffer])
++        }
++      }
++      return true
++    }
++  }
++}
++
++/** 在 AudioWorkletGlobalScope 中注册处理器；主线程导入时无副作用。 */
++export function registerPcmWorkletProcessor(scope: WorkletGlobalScopeLike = globalThis as WorkletGlobalScopeLike): void {
++  if (typeof scope.registerProcessor !== 'function') return
++  scope.registerProcessor(PCM_WORKLET_PROCESSOR_NAME, createPcmWorkletProcessorClass(scope))
++}
++
++registerPcmWorkletProcessor()
+diff --git a/frontend/src/controllers/voice/realtimeBridgeClient.ts b/frontend/src/controllers/voice/realtimeBridgeClient.ts
+new file mode 100644
+index 0000000..b60b7de
+--- /dev/null
++++ b/frontend/src/controllers/voice/realtimeBridgeClient.ts
+@@ -0,0 +1,476 @@
++/**
++ * 浏览器 ↔ 后端实时语音桥接客户端（T3-BATCH-03 交付门一）。
++ *
++ * 职责边界：
++ * - 只连接本工程后端（`/api/v1/voice/realtime`），不持有任何豆包密钥；
++ * - 先 `POST /api/v1/voice/session-token` 获取短期一次性令牌，再以首条 `session.start` 完成授权；
++ * - 严格区分两类 sessionId：`bridgeSessionId`（`vs_` 令牌绑定会话 ID）与
++ *   `upstreamSessionId`（`session.created.sessionId`，豆包上游会话 ID）；
++ * - 上行 6 类消息、下行 12 类消息解析基础；音频每帧解码后 ≤640 B；
++ * - 空闲超时以 `error{VOICE_SESSION_IDLE_TIMEOUT, recoverable}` + WebSocket close 为准，
++ *   不依赖 `session.closed`；不自动重连、不伪造关闭确认。
++ *
++ * 本客户端不调用状态机、不直接驱动 UI，也不实现门二/门三功能。
++ */
++import { ApiError, apiPost } from '@/api/http'
++import type {
++  VoiceBridgeClientMessage,
++  VoiceBridgeErrorCategory,
++  VoiceBridgeServerMessage,
++  VoiceBridgeSessionTokenResponse,
++} from '@/types/voice-bridge'
++
++export const VOICE_SESSION_TOKEN_PATH = '/api/v1/voice/session-token'
++export const VOICE_REALTIME_PATH = '/api/v1/voice/realtime'
++export const VOICE_AUDIO_MAX_FRAME_BYTES = 640
++export const VOICE_IDLE_TIMEOUT_CODE = 'VOICE_SESSION_IDLE_TIMEOUT'
++
++export interface WebSocketLike {
++  readonly readyState: number
++  send(data: string): void
++  close(code?: number, reason?: string): void
++  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void
++  removeEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void
++}
++
++export interface RealtimeBridgeCloseEvent {
++  readonly code: number
++  readonly reason: string
++  readonly wasClean: boolean
++}
++
++export class RealtimeBridgeError extends Error {
++  readonly code: string
++  readonly category: VoiceBridgeErrorCategory
++
++  constructor(code: string, category: VoiceBridgeErrorCategory, message: string) {
++    super(message)
++    this.name = 'RealtimeBridgeError'
++    this.code = code
++    this.category = category
++  }
++}
++
++export interface RealtimeBridgeClientOptions {
++  readonly fetchToken?: (signal?: AbortSignal) => Promise<VoiceBridgeSessionTokenResponse>
++  readonly createWebSocket?: (url: string) => WebSocketLike
++  readonly resolveWebSocketUrl?: (location?: Pick<Location, 'protocol' | 'host'>) => string
++  readonly isSecureContext?: boolean
++  readonly sessionStartTimeoutMs?: number
++  readonly onMessage?: (message: VoiceBridgeServerMessage) => void
++  readonly onClose?: (event: RealtimeBridgeCloseEvent) => void
++  readonly onError?: (error: RealtimeBridgeError) => void
++}
++
++export interface RealtimeBridgeConnectResult {
++  readonly bridgeSessionId: string
++  readonly upstreamSessionId: string
++}
++
++const WS_OPEN = 1
++const WS_CLOSING = 2
++const WS_CLOSED = 3
++
++const SERVER_MESSAGE_TYPES = new Set([
++  'session.created',
++  'transcript.started',
++  'transcript.delta',
++  'transcript.completed',
++  'assistant.text.delta',
++  'assistant.text.done',
++  'assistant.audio.started',
++  'assistant.audio.delta',
++  'assistant.audio.done',
++  'response.canceled',
++  'session.closed',
++  'error',
++])
++
++const ERROR_CATEGORIES = new Set<VoiceBridgeErrorCategory>(['recoverable', 'reconnect', 'fatal'])
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === 'object' && value !== null && !Array.isArray(value)
++}
++
++function nonEmptyString(value: unknown): value is string {
++  return typeof value === 'string' && value.length > 0
++}
++
++/** 字节数组 → Base64（不依赖 Node Buffer，浏览器与 jsdom 均可用）。 */
++export function bytesToBase64(bytes: Uint8Array): string {
++  const chunkSize = 0x8000
++  let binary = ''
++  for (let offset = 0; offset < bytes.length; offset += chunkSize) {
++    const chunk = bytes.subarray(offset, offset + chunkSize)
++    binary += String.fromCharCode(...chunk)
++  }
++  return btoa(binary)
++}
++
++/** 根据页面协议与可选 VITE_API_BASE_URL 构造后端 WebSocket 地址（HTTPS 必须 wss://）。 */
++export function buildWebSocketUrl(
++  location: Pick<Location, 'protocol' | 'host'> | undefined = typeof window === 'undefined' ? undefined : window.location,
++  apiBaseUrl: string = import.meta.env.VITE_API_BASE_URL ?? '',
++): string {
++  const base = apiBaseUrl.replace(/\/+$/, '')
++  if (/^https?:\/\//i.test(base)) {
++    const wsBase = base.replace(/^http:/i, 'ws:').replace(/^https:/i, 'wss:')
++    return wsBase.endsWith('/api') ? `${wsBase}/v1/voice/realtime` : `${wsBase}${VOICE_REALTIME_PATH}`
++  }
++  const protocol = location?.protocol === 'https:' ? 'wss:' : 'ws:'
++  const host = location?.host ?? '127.0.0.1:5173'
++  return `${protocol}//${host}${VOICE_REALTIME_PATH}`
++}
++
++/** WebSocket 关闭码 → 归一化错误（fatal 不重试；其余按可恢复处理）。 */
++export function classifyCloseCode(code: number): RealtimeBridgeError {
++  if (code === 1000) {
++    return new RealtimeBridgeError('VOICE_CLOSED_UNEXPECTEDLY', 'recoverable', '语音连接已关闭')
++  }
++  if (code === 1008 || code === 1009 || code === 4401 || code === 4000) {
++    return new RealtimeBridgeError(`VOICE_WS_CLOSE_${code}`, 'fatal', '语音连接被拒绝')
++  }
++  if (code === 4429) {
++    return new RealtimeBridgeError('VOICE_RATE_LIMITED', 'recoverable', '语音消息过于频繁')
++  }
++  if (code === 1013) {
++    return new RealtimeBridgeError('VOICE_CONNECTION_LIMIT', 'recoverable', '当前语音连接已满')
++  }
++  return new RealtimeBridgeError(`VOICE_WS_CLOSE_${code}`, 'recoverable', '语音连接已中断')
++}
++
++/** 解析后端下行 JSON 消息；未知类型或不合规字段返回 null，不抛异常中断连接。 */
++export function parseServerMessage(raw: string): VoiceBridgeServerMessage | null {
++  let parsed: unknown
++  try {
++    parsed = JSON.parse(raw)
++  } catch {
++    return null
++  }
++  if (!isRecord(parsed) || typeof parsed.type !== 'string' || !SERVER_MESSAGE_TYPES.has(parsed.type)) {
++    return null
++  }
++  const type = parsed.type
++  switch (type) {
++    case 'session.created':
++      return nonEmptyString(parsed.sessionId) ? { type, sessionId: parsed.sessionId } : null
++    case 'transcript.started':
++      return { type, ...(nonEmptyString(parsed.itemId) ? { itemId: parsed.itemId } : {}) }
++    case 'transcript.delta':
++      return typeof parsed.delta === 'string'
++        ? { type, delta: parsed.delta, ...(nonEmptyString(parsed.itemId) ? { itemId: parsed.itemId } : {}) }
++        : null
++    case 'transcript.completed':
++      return typeof parsed.text === 'string'
++        ? { type, text: parsed.text, ...(nonEmptyString(parsed.itemId) ? { itemId: parsed.itemId } : {}) }
++        : null
++    case 'assistant.text.delta':
++      return typeof parsed.delta === 'string' ? { type, delta: parsed.delta } : null
++    case 'assistant.text.done':
++      return typeof parsed.text === 'string' ? { type, text: parsed.text } : null
++    case 'assistant.audio.started':
++      return { type }
++    case 'assistant.audio.delta':
++      return typeof parsed.pcmBase64 === 'string' ? { type, pcmBase64: parsed.pcmBase64 } : null
++    case 'assistant.audio.done':
++      return { type }
++    case 'response.canceled':
++      return { type }
++    case 'session.closed':
++      return { type }
++    case 'error':
++      return nonEmptyString(parsed.code) &&
++        typeof parsed.message === 'string' &&
++        ERROR_CATEGORIES.has(parsed.category as VoiceBridgeErrorCategory)
++        ? {
++            type,
++            code: parsed.code,
++            message: parsed.message,
++            category: parsed.category as VoiceBridgeErrorCategory,
++          }
++        : null
++    default:
++      return null
++  }
++}
++
++function createRequestId(): string {
++  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`
++}
++
++export class RealtimeBridgeClient {
++  private readonly options: RealtimeBridgeClientOptions
++  private readonly sessionStartTimeoutMs: number
++  private ws: WebSocketLike | null = null
++  private token: string | null = null
++  private closed = false
++  private connected = false
++  private bridgeSessionIdValue: string | null = null
++  private upstreamSessionIdValue: string | null = null
++  private sessionStartTimer: ReturnType<typeof setTimeout> | null = null
++  private pendingAbort: (() => void) | null = null
++  private listeners: Array<{ type: 'open' | 'message' | 'error' | 'close'; handler: (event: any) => void }> = []
++
++  constructor(options: RealtimeBridgeClientOptions = {}) {
++    this.options = options
++    this.sessionStartTimeoutMs = options.sessionStartTimeoutMs ?? 5000
++  }
++
++  get bridgeSessionId(): string | null {
++    return this.bridgeSessionIdValue
++  }
++
++  get upstreamSessionId(): string | null {
++    return this.upstreamSessionIdValue
++  }
++
++  get isConnected(): boolean {
++    return this.connected && this.ws?.readyState === WS_OPEN
++  }
++
++  /**
++   * 获取短期令牌 → 建立 WebSocket → 发送首条 session.start → 等待 session.created。
++   * `signal` 可在任一异步阶段取消（如用户取消授权或离开页面），并保证清理全部资源。
++   */
++  async connect(signal?: AbortSignal): Promise<RealtimeBridgeConnectResult> {
++    if (this.closed) {
++      throw new RealtimeBridgeError('VOICE_CLIENT_CLOSED', 'fatal', '语音客户端已关闭')
++    }
++    if (signal?.aborted) {
++      throw new RealtimeBridgeError('VOICE_CONNECT_ABORTED', 'recoverable', '语音连接已取消')
++    }
++    const secure = this.options.isSecureContext ?? (typeof globalThis.isSecureContext === 'boolean' ? globalThis.isSecureContext : true)
++    if (!secure) {
++      throw new RealtimeBridgeError('INSECURE_CONTEXT', 'fatal', '当前页面不支持安全语音连接')
++    }
++
++    let tokenResponse: VoiceBridgeSessionTokenResponse
++    try {
++      tokenResponse = this.options.fetchToken
++        ? await this.options.fetchToken(signal)
++        : await apiPost<VoiceBridgeSessionTokenResponse>(VOICE_SESSION_TOKEN_PATH, {}, signal)
++    } catch (error) {
++      if (signal?.aborted) {
++        throw new RealtimeBridgeError('VOICE_CONNECT_ABORTED', 'recoverable', '语音连接已取消')
++      }
++      if (error instanceof RealtimeBridgeError) throw error
++      const status = error instanceof ApiError ? error.status : 0
++      throw new RealtimeBridgeError(
++        status === 403 ? 'VOICE_ORIGIN_DENIED' : status === 429 ? 'VOICE_TOKEN_RATE_LIMITED' : 'VOICE_TOKEN_FETCH_FAILED',
++        status === 403 ? 'fatal' : 'recoverable',
++        '暂时无法获取语音会话',
++      )
++    }
++
++    if (signal?.aborted || this.closed) {
++      throw new RealtimeBridgeError('VOICE_CONNECT_ABORTED', 'recoverable', '语音连接已取消')
++    }
++    if (!nonEmptyString(tokenResponse.sessionId) || !nonEmptyString(tokenResponse.token)) {
++      throw new RealtimeBridgeError('VOICE_TOKEN_INVALID', 'fatal', '语音会话凭证无效')
++    }
++
++    this.bridgeSessionIdValue = tokenResponse.sessionId
++    this.token = tokenResponse.token
++    const url = this.options.resolveWebSocketUrl
++      ? this.options.resolveWebSocketUrl(typeof window === 'undefined' ? undefined : window.location)
++      : buildWebSocketUrl()
++
++    return await new Promise<RealtimeBridgeConnectResult>((resolve, reject) => {
++      let settled = false
++      const cleanup = () => {
++        this.sessionStartTimer && clearTimeout(this.sessionStartTimer)
++        this.sessionStartTimer = null
++        this.pendingAbort = null
++        signal?.removeEventListener('abort', onAbort)
++      }
++      const fail = (error: RealtimeBridgeError) => {
++        if (settled) return
++        settled = true
++        cleanup()
++        this.detachAndCloseSocket()
++        this.token = null
++        this.options.onError?.(error)
++        reject(error)
++      }
++      const onAbort = () => fail(new RealtimeBridgeError('VOICE_CONNECT_ABORTED', 'recoverable', '语音连接已取消'))
++      this.pendingAbort = () => onAbort()
++
++      let ws: WebSocketLike
++      try {
++        ws = this.options.createWebSocket ? this.options.createWebSocket(url) : new WebSocket(url)
++      } catch {
++        fail(new RealtimeBridgeError('VOICE_WS_CREATE_FAILED', 'recoverable', '暂时无法建立语音连接'))
++        return
++      }
++      this.ws = ws
++      signal?.addEventListener('abort', onAbort, { once: true })
++
++      const add = (type: 'open' | 'message' | 'error' | 'close', handler: (event: any) => void) => {
++        ws.addEventListener(type, handler)
++        this.listeners.push({ type, handler })
++      }
++
++      this.sessionStartTimer = setTimeout(() => {
++        fail(new RealtimeBridgeError('VOICE_SESSION_CREATE_TIMEOUT', 'recoverable', '语音连接超时'))
++      }, this.sessionStartTimeoutMs)
++
++      add('open', () => {
++        if (settled || this.closed || !this.token) return
++        try {
++          this.sendRaw({
++            type: 'session.start',
++            requestId: createRequestId(),
++            token: this.token,
++            sessionId: this.bridgeSessionIdValue!,
++          })
++        } catch {
++          fail(new RealtimeBridgeError('VOICE_SESSION_START_SEND_FAILED', 'recoverable', '语音会话启动失败'))
++        }
++      })
++
++      add('message', (event: { data?: unknown }) => {
++        if (typeof event?.data !== 'string') return
++        const message = parseServerMessage(event.data)
++        if (!message) return
++
++        if (message.type === 'error') {
++          const error = new RealtimeBridgeError(message.code, message.category, message.message)
++          // 空闲超时等 error 消息本身就是结束信号，不依赖 session.closed
++          this.options.onMessage?.(message)
++          if (settled) {
++            this.connected = false
++            this.token = null
++            this.options.onError?.(error)
++            cleanup()
++            this.detachAndCloseSocket()
++          } else {
++            fail(error)
++          }
++          return
++        }
++
++        if (message.type === 'session.created') {
++          if (!settled) {
++            if (!nonEmptyString(message.sessionId)) {
++              fail(new RealtimeBridgeError('VOICE_UPSTREAM_SESSION_ID_INVALID', 'recoverable', '语音会话标识无效'))
++              return
++            }
++            this.upstreamSessionIdValue = message.sessionId
++            this.connected = true
++            this.token = null
++            settled = true
++            cleanup()
++            resolve({ bridgeSessionId: this.bridgeSessionIdValue!, upstreamSessionId: message.sessionId })
++          }
++          this.options.onMessage?.(message)
++          return
++        }
++
++        this.options.onMessage?.(message)
++      })
++
++      add('error', () => {
++        // WebSocket 原生 error 后通常紧接 close；此处不提前 reject 以保留关闭码信息
++      })
++
++      add('close', (event: { code?: number; reason?: string; wasClean?: boolean }) => {
++        const closeEvent: RealtimeBridgeCloseEvent = {
++          code: typeof event?.code === 'number' ? event.code : 1006,
++          reason: typeof event?.reason === 'string' ? event.reason : '',
++          wasClean: Boolean(event?.wasClean),
++        }
++        this.connected = false
++        this.token = null
++        if (!settled) {
++          fail(classifyCloseCode(closeEvent.code))
++          return
++        }
++        cleanup()
++        this.detachListeners()
++        this.options.onClose?.(closeEvent)
++      })
++    })
++  }
++
++  /** 发送上行音频帧；每帧解码后必须 ∈ [1, 640] 字节，且仅在已连接状态下发送。 */
++  sendAudioFrame(pcm: Uint8Array): void {
++    if (!this.isConnected) {
++      throw new RealtimeBridgeError('VOICE_NOT_CONNECTED', 'recoverable', '语音连接尚未建立')
++    }
++    if (pcm.length < 1 || pcm.length > VOICE_AUDIO_MAX_FRAME_BYTES) {
++      throw new RealtimeBridgeError('VOICE_AUDIO_FRAME_INVALID', 'fatal', '音频帧长度不符合要求')
++    }
++    this.sendRaw({ type: 'audio.append', pcmBase64: bytesToBase64(pcm) })
++  }
++
++  sendResponseCancel(): void {
++    this.sendConnected({ type: 'response.cancel' })
++  }
++
++  sendPause(): void {
++    this.sendConnected({ type: 'session.pause' })
++  }
++
++  sendResume(): void {
++    this.sendConnected({ type: 'session.resume' })
++  }
++
++  sendEnd(): void {
++    this.sendConnected({ type: 'session.end' })
++  }
++
++  /** 幂等关闭：移除全部监听器、清定时器、关闭 WebSocket，不伪造 session.closed。 */
++  close(code = 1000, reason = 'client_close'): void {
++    if (this.closed) return
++    this.closed = true
++    this.connected = false
++    this.token = null
++    this.pendingAbort?.()
++    this.pendingAbort = null
++    if (this.sessionStartTimer) {
++      clearTimeout(this.sessionStartTimer)
++      this.sessionStartTimer = null
++    }
++    this.detachAndCloseSocket(code, reason)
++  }
++
++  private sendConnected(message: VoiceBridgeClientMessage): void {
++    if (!this.isConnected) {
++      throw new RealtimeBridgeError('VOICE_NOT_CONNECTED', 'recoverable', '语音连接尚未建立')
++    }
++    this.sendRaw(message)
++  }
++
++  private sendRaw(message: VoiceBridgeClientMessage): void {
++    if (!this.ws || this.ws.readyState !== WS_OPEN) {
++      throw new RealtimeBridgeError('VOICE_NOT_CONNECTED', 'recoverable', '语音连接尚未建立')
++    }
++    this.ws.send(JSON.stringify(message))
++  }
++
++  private detachListeners(): void {
++    if (this.ws) {
++      for (const { type, handler } of this.listeners) {
++        try {
++          this.ws.removeEventListener(type, handler)
++        } catch {
++          //  ignores cleanup errors from fake sockets
++        }
++      }
++    }
++    this.listeners = []
++  }
++
++  private detachAndCloseSocket(code = 1000, reason = 'client_close'): void {
++    const ws = this.ws
++    this.detachListeners()
++    this.ws = null
++    if (ws && ws.readyState !== WS_CLOSED && ws.readyState !== WS_CLOSING) {
++      try {
++        ws.close(code, reason)
++      } catch {
++        // close 幂等，忽略已关闭 socket 的异常
++      }
++    }
++  }
++}
+diff --git a/frontend/tests/audio-capture-pipeline.spec.ts b/frontend/tests/audio-capture-pipeline.spec.ts
+new file mode 100644
+index 0000000..c92d878
+--- /dev/null
++++ b/frontend/tests/audio-capture-pipeline.spec.ts
+@@ -0,0 +1,357 @@
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  AudioCapturePipeline,
++  startCaptureAndBridge,
++} from '@/controllers/voice/audioCapturePipeline'
++import {
++  createPcmWorkletProcessorClass,
++  downmixToMono,
++  PCM_INPUT_FRAME_BYTES,
++  PCM_WORKLET_PROCESSOR_NAME,
++  PcmResampler,
++  registerPcmWorkletProcessor,
++  type WorkletGlobalScopeLike,
++  type WorkletProcessorBase,
++} from '@/controllers/voice/pcm-processor.worklet'
++import { RealtimeBridgeClient, type WebSocketLike } from '@/controllers/voice/realtimeBridgeClient'
++import type { VoiceBridgeSessionTokenResponse } from '@/types/voice-bridge'
++
++class FakeTrack {
++  stop = vi.fn()
++}
++
++class FakeStream {
++  readonly tracks: FakeTrack[]
++  constructor(count = 1) {
++    this.tracks = Array.from({ length: count }, () => new FakeTrack())
++  }
++  getTracks(): FakeTrack[] {
++    return this.tracks
++  }
++}
++
++interface FakeWorkletNode {
++  port: { onmessage: ((event: MessageEvent) => void) | null; close: ReturnType<typeof vi.fn> }
++  connect: ReturnType<typeof vi.fn>
++  disconnect: ReturnType<typeof vi.fn>
++}
++
++class FakeAudioContext {
++  audioWorklet = { addModule: vi.fn().mockResolvedValue(undefined) }
++  createMediaStreamSource = vi.fn().mockReturnValue({ connect: vi.fn(), disconnect: vi.fn() })
++  createAudioWorkletNode = vi.fn().mockReturnValue({
++    port: { onmessage: null, close: vi.fn() },
++    connect: vi.fn(),
++    disconnect: vi.fn(),
++  } satisfies FakeWorkletNode)
++  close = vi.fn().mockResolvedValue(undefined)
++}
++
++class FakeWebSocket implements WebSocketLike {
++  readyState = 0
++  sent: string[] = []
++  listeners = new Map<string, Set<(event: any) => void>>()
++  closeCalls: number[] = []
++
++  constructor(readonly url: string) {}
++  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void {
++    const set = this.listeners.get(type) ?? new Set()
++    set.add(listener)
++    this.listeners.set(type, set)
++  }
++  removeEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void {
++    this.listeners.get(type)?.delete(listener)
++  }
++  send(data: string): void {
++    this.sent.push(data)
++  }
++  close(code?: number): void {
++    this.closeCalls.push(code ?? 1000)
++    this.readyState = 3
++    this.emit('close', { code: code ?? 1000, reason: '', wasClean: true })
++  }
++  emitOpen(): void {
++    this.readyState = 1
++    this.emit('open', {})
++  }
++  emitMessage(msg: unknown): void {
++    this.emit('message', { data: JSON.stringify(msg) })
++  }
++  emitClose(code: number): void {
++    this.readyState = 3
++    this.emit('close', { code, reason: '', wasClean: code === 1000 })
++  }
++  private emit(type: string, event: unknown): void {
++    for (const listener of this.listeners.get(type) ?? []) listener(event)
++  }
++  get listenerCount(): number {
++    return [...this.listeners.values()].reduce((sum, set) => sum + set.size, 0)
++  }
++}
++
++const tokenResponse: VoiceBridgeSessionTokenResponse = {
++  sessionId: 'vs_gate1_binding',
++  token: 'v1.payload.sig',
++  expiresAt: '2026-12-30T14:00:00Z',
++  maxUses: 1,
++}
++
++function makePipeline(options: {
++  stream?: FakeStream
++  context?: FakeAudioContext
++  getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>
++  onFrame?: (pcm: Uint8Array) => void | Promise<void>
++  onError?: (error: Error) => void
++} = {}) {
++  const stream = options.stream ?? new FakeStream()
++  const context = options.context ?? new FakeAudioContext()
++  const getUserMedia = options.getUserMedia ?? vi.fn().mockResolvedValue(stream)
++  const onFrame = options.onFrame ?? vi.fn()
++  const pipeline = new AudioCapturePipeline({
++    getUserMedia: getUserMedia as unknown as (constraints: MediaStreamConstraints) => Promise<MediaStream>,
++    createAudioContext: () => context as unknown as AudioContext,
++    workletModuleUrl: '/fake/pcm-processor.worklet.js',
++    onFrame,
++    onError: options.onError,
++  })
++  return { pipeline, stream, context, getUserMedia, onFrame }
++}
++
++async function flushMicrotasks(): Promise<void> {
++  for (let i = 0; i < 6; i += 1) await Promise.resolve()
++}
++
++function makeNode(context: FakeAudioContext): FakeWorkletNode {
++  return context.createAudioWorkletNode.mock.results[0]?.value as FakeWorkletNode
++}
++
++function feedWorkletFrame(context: FakeAudioContext, byte = 1): void {
++  const node = makeNode(context)
++  const pcm = new Uint8Array(PCM_INPUT_FRAME_BYTES).fill(byte)
++  node.port.onmessage?.({ data: { pcm: pcm.buffer } } as MessageEvent)
++}
++
++function makeBridge(options: {
++  tokens?: (signal?: AbortSignal) => Promise<VoiceBridgeSessionTokenResponse>
++  createWebSocket?: (url: string) => WebSocketLike
++} = {}) {
++  const sockets: FakeWebSocket[] = []
++  const fetchToken = options.tokens ?? vi.fn().mockResolvedValue(tokenResponse)
++  const client = new RealtimeBridgeClient({
++    fetchToken,
++    createWebSocket: (url) => {
++      const socket = options.createWebSocket ? options.createWebSocket(url) : new FakeWebSocket(url)
++      sockets.push(socket as FakeWebSocket)
++      return socket
++    },
++    sessionStartTimeoutMs: 1000,
++  })
++  return { client, sockets, fetchToken }
++}
++
++afterEach(() => {
++  vi.useRealTimers()
++  vi.restoreAllMocks()
++})
++
++describe('PCM resampler and worklet processor', () => {
++  it('downmixes stereo and resamples 48kHz to 16kHz with continuous phase', () => {
++    const stereo = [new Float32Array([1, 1]), new Float32Array([0, 0])]
++    expect(Array.from(downmixToMono(stereo))).toEqual([0.5, 0.5])
++
++    const single = new PcmResampler(48000, 16000)
++    const blockwise = new PcmResampler(48000, 16000)
++    const signal = Float32Array.from({ length: 960 }, (_, i) => Math.sin((2 * Math.PI * 440 * i) / 48000))
++    const expected = single.pushMono(signal)
++    const actual = new Float32Array([
++      ...blockwise.pushMono(signal.subarray(0, 128)),
++      ...blockwise.pushMono(signal.subarray(128, 384)),
++      ...blockwise.pushMono(signal.subarray(384, 960)),
++    ])
++    expect(expected.length).toBe(320)
++    expect(actual.length).toBe(expected.length)
++    for (let i = 0; i < expected.length; i += 1) {
++      expect(Math.abs(actual[i] - expected[i])).toBeLessThan(1e-6)
++    }
++  })
++
++  it('encodes int16 little-endian correctly', () => {
++    const bytes = PcmResampler.encodeInt16LE(new Float32Array([1, -1, 0, 0.5]))
++    const view = new DataView(bytes.buffer)
++    expect(bytes.length).toBe(8)
++    expect(view.getInt16(0, true)).toBe(32767)
++    expect(view.getInt16(2, true)).toBe(-32768)
++    expect(view.getInt16(4, true)).toBe(0)
++    expect(view.getInt16(6, true)).toBe(16384)
++  })
++
++  it('registers worklet processor that posts 640B int16 frames with transfer list', () => {
++    const posted: Array<{ message: any; transfer: Transferable[] }> = []
++    class FakeBaseProcessor {
++      port = {
++        postMessage: (message: unknown, transfer?: Transferable[]) => {
++          posted.push({ message, transfer: transfer ?? [] })
++        },
++        onmessage: null,
++        close: () => {},
++      }
++      process(_inputs: Float32Array[][]): boolean {
++        return true
++      }
++    }
++    const registered: Array<{ name: string; ctor: new (options?: unknown) => WorkletProcessorBase }> = []
++    const scope: WorkletGlobalScopeLike = {
++      sampleRate: 48000,
++      AudioWorkletProcessor: FakeBaseProcessor as unknown as WorkletGlobalScopeLike['AudioWorkletProcessor'],
++      registerProcessor: (name, ctor) => {
++        registered.push({ name, ctor })
++      },
++    }
++    registerPcmWorkletProcessor(scope)
++    expect(registered[0]?.name).toBe(PCM_WORKLET_PROCESSOR_NAME)
++
++    const processor = new registered[0].ctor({ processorOptions: { targetSampleRate: 16000 } })
++    const block = new Float32Array(128).fill(1)
++    for (let i = 0; i < 9; i += 1) processor.process([[block]])
++    expect(posted.length).toBe(1)
++    expect(posted[0].message.type).toBe('pcm')
++    expect(posted[0].message.pcm.byteLength).toBe(PCM_INPUT_FRAME_BYTES)
++    expect(posted[0].transfer).toHaveLength(1)
++    const view = new DataView(posted[0].message.pcm)
++    expect(view.getInt16(0, true)).toBe(32767)
++    expect(() => createPcmWorkletProcessorClass({ ...scope, sampleRate: undefined })).toThrow()
++  })
++})
++
++describe('AudioCapturePipeline: pacing and resource release', () => {
++  it('emits at most one 640B frame per 20ms tick and never bursts backlog', async () => {
++    vi.useFakeTimers()
++    const { pipeline, stream, context, onFrame } = makePipeline()
++    await pipeline.start()
++    expect(context.audioWorklet.addModule).toHaveBeenCalledWith('/fake/pcm-processor.worklet.js')
++    expect(context.createAudioWorkletNode).toHaveBeenCalledWith(
++      PCM_WORKLET_PROCESSOR_NAME,
++      expect.objectContaining({ numberOfOutputs: 0 }),
++    )
++    expect(makeNode(context).port.onmessage).not.toBeNull()
++
++    feedWorkletFrame(context, 1)
++    feedWorkletFrame(context, 2)
++    feedWorkletFrame(context, 3)
++    await vi.advanceTimersByTimeAsync(20)
++    expect(onFrame).toHaveBeenCalledTimes(1)
++    expect((onFrame as ReturnType<typeof vi.fn>).mock.calls[0][0]).toHaveLength(PCM_INPUT_FRAME_BYTES)
++    await vi.advanceTimersByTimeAsync(20)
++    expect(onFrame).toHaveBeenCalledTimes(2)
++    await vi.advanceTimersByTimeAsync(20)
++    expect(onFrame).toHaveBeenCalledTimes(3)
++
++    await pipeline.stop()
++    await vi.advanceTimersByTimeAsync(100)
++    expect(onFrame).toHaveBeenCalledTimes(3)
++    expect(stream.tracks.every((track) => track.stop.mock.calls.length === 1)).toBe(true)
++    expect(context.close).toHaveBeenCalledTimes(1)
++    expect(makeNode(context).port.close).toHaveBeenCalledTimes(1)
++    await pipeline.stop()
++    expect(context.close).toHaveBeenCalledTimes(1)
++  })
++
++  it('stops frame emission immediately on pause()', async () => {
++    vi.useFakeTimers()
++    const { pipeline, context, onFrame } = makePipeline()
++    await pipeline.start()
++    feedWorkletFrame(context)
++    pipeline.pause()
++    await vi.advanceTimersByTimeAsync(60)
++    expect(onFrame).not.toHaveBeenCalled()
++    await pipeline.stop()
++  })
++
++  it('rejects insecure context without calling getUserMedia', async () => {
++    const { pipeline, getUserMedia } = makePipeline()
++    vi.stubGlobal('isSecureContext', false)
++    await expect(pipeline.start()).rejects.toMatchObject({ code: 'INSECURE_CONTEXT', category: 'fatal' })
++    expect(getUserMedia).not.toHaveBeenCalled()
++    vi.unstubAllGlobals()
++  })
++
++  it('releases tracks and AudioContext when AudioWorklet.loadModule fails', async () => {
++    const context = new FakeAudioContext()
++    context.audioWorklet.addModule.mockRejectedValue(new Error('worklet unavailable'))
++    const { pipeline, stream } = makePipeline({ context })
++    await expect(pipeline.start()).rejects.toMatchObject({ code: 'AUDIO_WORKLET_UNAVAILABLE' })
++    expect(stream.tracks.every((track) => track.stop.mock.calls.length === 1)).toBe(true)
++    expect(context.close).toHaveBeenCalledTimes(1)
++  })
++})
++
++describe('startCaptureAndBridge: parallel async failure cleanup', () => {
++  it('releases microphone track when mic succeeds but token fetch fails', async () => {
++    const { pipeline, stream, context } = makePipeline()
++    const { client, sockets } = makeBridge({
++      tokens: vi.fn().mockRejectedValue(new Error('token 403')),
++    })
++    await expect(startCaptureAndBridge({ pipeline, client })).rejects.toBeInstanceOf(Error)
++    expect(stream.tracks.every((t) => t.stop.mock.calls.length === 1)).toBe(true)
++    expect(sockets).toHaveLength(0)
++    expect(context.close).toHaveBeenCalled()
++    client.close()
++  })
++
++  it('releases microphone track and closes socket when token succeeds but WS fails', async () => {
++    const { pipeline, stream, context } = makePipeline()
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeBridge({
++      createWebSocket: () => socket,
++    })
++    const promise = startCaptureAndBridge({ pipeline, client })
++    await flushMicrotasks()
++    socket.emitOpen()
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    socket.emitClose(1013)
++    await expect(promise).rejects.toMatchObject({ code: 'VOICE_CONNECTION_LIMIT' })
++    expect(stream.tracks.every((t) => t.stop.mock.calls.length === 1)).toBe(true)
++    expect(context.close).toHaveBeenCalledTimes(1)
++    expect(socket.listenerCount).toBe(0)
++    expect(socket.readyState).toBe(3)
++  })
++
++  it('releases all resources when WS opens but session.start is rejected', async () => {
++    const { pipeline, stream, context } = makePipeline()
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeBridge({ createWebSocket: () => socket })
++    const promise = startCaptureAndBridge({ pipeline, client })
++    await flushMicrotasks()
++    socket.emitOpen()
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    socket.emitMessage({ type: 'error', code: 'VOICE_SESSION_UNAUTHORIZED', message: 'reject', category: 'fatal' })
++    await expect(promise).rejects.toMatchObject({ code: 'VOICE_SESSION_UNAUTHORIZED', category: 'fatal' })
++    expect(stream.tracks.every((t) => t.stop.mock.calls.length === 1)).toBe(true)
++    expect(context.close).toHaveBeenCalledTimes(1)
++    expect(socket.listenerCount).toBe(0)
++    expect(socket.closeCalls.length).toBe(1)
++  })
++
++  it('releases late-arriving microphone stream when user cancels or leaves during async authorization', async () => {
++    const stream = new FakeStream()
++    const context = new FakeAudioContext()
++    let resolveMic!: (stream: MediaStream) => void
++    const getUserMedia = vi.fn().mockImplementation(
++      () => new Promise<MediaStream>((resolve) => { resolveMic = resolve }),
++    )
++    const { pipeline } = makePipeline({ stream, context, getUserMedia })
++    const { client, sockets } = makeBridge()
++    const controller = new AbortController()
++    const promise = startCaptureAndBridge({ pipeline, client, signal: controller.signal })
++    await vi.waitFor(() => expect(getUserMedia).toHaveBeenCalled())
++    controller.abort()
++    resolveMic(stream as unknown as MediaStream)
++    await expect(promise).rejects.toBeDefined()
++    expect(stream.tracks.every((t) => t.stop.mock.calls.length === 1)).toBe(true)
++    expect(context.audioWorklet.addModule).not.toHaveBeenCalled()
++    expect(context.close).not.toHaveBeenCalled()
++    expect(sockets.every((socket) => socket.listenerCount === 0 && socket.closeCalls.length >= 1)).toBe(true)
++    client.close()
++  })
++})
+diff --git a/frontend/tests/fixtures/bridge-gate1-contract.json b/frontend/tests/fixtures/bridge-gate1-contract.json
+new file mode 100644
+index 0000000..90d106e
+--- /dev/null
++++ b/frontend/tests/fixtures/bridge-gate1-contract.json
+@@ -0,0 +1,139 @@
++{
++  "upstream": [
++    {
++      "type": "session.start",
++      "requestId": "req_gate1_001",
++      "token": "v1.payload.signature",
++      "sessionId": "vs_gate1_binding_001"
++    },
++    {
++      "type": "audio.append",
++      "pcmBase64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/wABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4fICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj9AQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVpbXF1eX2BhYmNkZWZnaGlqa2xtbm9wcXJzdHV2d3h5ent8fX5/gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp+goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2+v8DBwsPExcbHyMnKy8zNzs/Q0dLT1NXW19jZ2tvc3d7f4OHi4+Tl5ufo6err7O3u7/Dx8vP09fb3+Pn6+/z9/v8AAQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4/QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1+fw=="
++    },
++    {
++      "type": "response.cancel"
++    },
++    {
++      "type": "session.pause"
++    },
++    {
++      "type": "session.resume"
++    },
++    {
++      "type": "session.end"
++    }
++  ],
++  "downstream": [
++    {
++      "type": "session.created",
++      "sessionId": "upstream_doubao_987"
++    },
++    {
++      "type": "transcript.started",
++      "itemId": "item_1"
++    },
++    {
++      "type": "transcript.delta",
++      "delta": "你好",
++      "itemId": "item_1"
++    },
++    {
++      "type": "transcript.completed",
++      "text": "你好呀",
++      "itemId": "item_1"
++    },
++    {
++      "type": "assistant.text.delta",
++      "delta": "我"
++    },
++    {
++      "type": "assistant.text.done",
++      "text": "我很好"
++    },
++    {
++      "type": "assistant.audio.started"
++    },
++    {
++      "type": "assistant.audio.delta",
++      "pcmBase64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++    },
++    {
++      "type": "assistant.audio.done"
++    },
++    {
++      "type": "response.canceled"
++    },
++    {
++      "type": "session.closed"
++    },
++    {
++      "type": "error",
++      "code": "VOICE_SESSION_IDLE_TIMEOUT",
++      "message": "长时间无交互，语音会话已关闭",
++      "category": "recoverable"
++    }
++  ],
++  "doubao_events": [
++    {
++      "type": "conversation.item.input_audio_transcription.started",
++      "payload": {
++        "item_id": "item_1"
++      }
++    },
++    {
++      "type": "conversation.item.input_audio_transcription.delta",
++      "payload": {
++        "delta": "你好",
++        "item_id": "item_1"
++      }
++    },
++    {
++      "type": "conversation.item.input_audio_transcription.completed",
++      "payload": {
++        "transcript": "你好呀",
++        "item_id": "item_1"
++      }
++    },
++    {
++      "type": "response.output_text.delta",
++      "payload": {
++        "delta": "我"
++      }
++    },
++    {
++      "type": "response.output_text.done",
++      "payload": {
++        "text": "我很好"
++      }
++    },
++    {
++      "type": "response.output_audio.started",
++      "payload": {}
++    },
++    {
++      "type": "response.output_audio.delta",
++      "payload": {
++        "delta": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++      }
++    },
++    {
++      "type": "response.output_audio.done",
++      "payload": {}
++    },
++    {
++      "type": "response.canceled",
++      "payload": {}
++    },
++    {
++      "type": "session.closed",
++      "payload": {}
++    },
++    {
++      "type": "error",
++      "payload": {
++        "code": 45000003,
++        "message": "idle timeout"
++      }
++    }
++  ]
++}
+diff --git a/frontend/tests/realtime-bridge-client.spec.ts b/frontend/tests/realtime-bridge-client.spec.ts
+new file mode 100644
+index 0000000..265d62f
+--- /dev/null
++++ b/frontend/tests/realtime-bridge-client.spec.ts
+@@ -0,0 +1,401 @@
++import { readFileSync } from 'node:fs'
++import { resolve } from 'node:path'
++
++import { afterEach, describe, expect, it, vi } from 'vitest'
++
++import {
++  buildWebSocketUrl,
++  bytesToBase64,
++  classifyCloseCode,
++  parseServerMessage,
++  RealtimeBridgeClient,
++  RealtimeBridgeError,
++  VOICE_REALTIME_PATH,
++  type WebSocketLike,
++} from '@/controllers/voice/realtimeBridgeClient'
++import type {
++  VoiceBridgeServerMessage,
++  VoiceBridgeSessionTokenResponse,
++} from '@/types/voice-bridge'
++
++class FakeWebSocket implements WebSocketLike {
++  readyState = 0
++  readonly sent: string[] = []
++  readonly listeners = new Map<string, Set<(event: any) => void>>()
++  closeCalls: Array<{ code?: number; reason?: string }> = []
++
++  constructor(readonly url: string) {}
++
++  addEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void {
++    const set = this.listeners.get(type) ?? new Set()
++    set.add(listener)
++    this.listeners.set(type, set)
++  }
++
++  removeEventListener(type: 'open' | 'message' | 'error' | 'close', listener: (event: any) => void): void {
++    this.listeners.get(type)?.delete(listener)
++  }
++
++  send(data: string): void {
++    if (this.readyState !== 1) throw new Error('socket not open')
++    this.sent.push(data)
++  }
++
++  close(code?: number, reason?: string): void {
++    this.closeCalls.push({ code, reason })
++    if (this.readyState === 3) return
++    this.readyState = 3
++    this.emit('close', { code: code ?? 1000, reason: reason ?? '', wasClean: true })
++  }
++
++  emitOpen(): void {
++    this.readyState = 1
++    this.emit('open', {})
++  }
++
++  emitMessage(message: unknown): void {
++    this.emit('message', { data: typeof message === 'string' ? message : JSON.stringify(message) })
++  }
++
++  emitClose(code: number, reason = ''): void {
++    this.readyState = 3
++    this.emit('close', { code, reason, wasClean: code === 1000 })
++  }
++
++  private emit(type: string, event: unknown): void {
++    for (const listener of this.listeners.get(type) ?? []) listener(event)
++  }
++
++  get listenerCount(): number {
++    return [...this.listeners.values()].reduce((sum, set) => sum + set.size, 0)
++  }
++}
++
++const tokenResponse: VoiceBridgeSessionTokenResponse = {
++  sessionId: 'vs_test_binding_001',
++  token: 'v1.payload.signature',
++  expiresAt: '2026-12-30T14:00:00Z',
++  maxUses: 1,
++}
++
++function makeClient(options: {
++  socket?: FakeWebSocket
++  fetchToken?: (signal?: AbortSignal) => Promise<VoiceBridgeSessionTokenResponse>
++  onMessage?: (message: VoiceBridgeServerMessage) => void
++  onClose?: (event: { code: number; reason: string; wasClean: boolean }) => void
++  onError?: (error: RealtimeBridgeError) => void
++  isSecureContext?: boolean
++} = {}) {
++  const sockets: FakeWebSocket[] = []
++  const fetchToken = options.fetchToken ?? vi.fn().mockResolvedValue(tokenResponse)
++  const client = new RealtimeBridgeClient({
++    fetchToken,
++    createWebSocket: (url) => {
++      const socket = options.socket ?? new FakeWebSocket(url)
++      sockets.push(socket)
++      return socket
++    },
++    onMessage: options.onMessage,
++    onClose: options.onClose,
++    onError: options.onError,
++    isSecureContext: options.isSecureContext,
++    sessionStartTimeoutMs: 1000,
++  })
++  return { client, sockets, fetchToken }
++}
++
++function firstSent(socket: FakeWebSocket): Record<string, unknown> {
++  return JSON.parse(socket.sent[0]) as Record<string, unknown>
++}
++
++async function flushMicrotasks(): Promise<void> {
++  for (let i = 0; i < 6; i += 1) await Promise.resolve()
++}
++
++async function connectWithCreated(
++  client: RealtimeBridgeClient,
++  socket: FakeWebSocket,
++  upstreamSessionId = 'up_1',
++): Promise<void> {
++  const promise = client.connect()
++  await flushMicrotasks()
++  socket.emitOpen()
++  await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++  socket.emitMessage({ type: 'session.created', sessionId: upstreamSessionId })
++  await promise
++}
++
++afterEach(() => {
++  vi.restoreAllMocks()
++})
++
++describe('realtime bridge client: url / base64 / parser', () => {
++  it('builds wss for https and ws for http, including absolute API base urls', () => {
++    expect(buildWebSocketUrl({ protocol: 'https:', host: 'example.com:8443' }, '')).toBe(
++      `wss://example.com:8443${VOICE_REALTIME_PATH}`,
++    )
++    expect(buildWebSocketUrl({ protocol: 'http:', host: '127.0.0.1:5173' }, '')).toBe(
++      `ws://127.0.0.1:5173${VOICE_REALTIME_PATH}`,
++    )
++    expect(buildWebSocketUrl({ protocol: 'http:', host: '127.0.0.1:5173' }, 'https://api.example.com/api')).toBe(
++      'wss://api.example.com/api/v1/voice/realtime',
++    )
++  })
++
++  it('encodes bytes to base64 without Node Buffer', () => {
++    expect(bytesToBase64(new Uint8Array([0, 1, 2, 255]))).toBe('AAEC/w==')
++  })
++
++  it('parses all 12 downstream message types and rejects malformed frames', () => {
++    const frames: VoiceBridgeServerMessage[] = [
++      { type: 'session.created', sessionId: 'up_1' },
++      { type: 'transcript.started', itemId: 'item_1' },
++      { type: 'transcript.delta', delta: '你好', itemId: 'item_1' },
++      { type: 'transcript.completed', text: '你好呀', itemId: 'item_1' },
++      { type: 'assistant.text.delta', delta: '我' },
++      { type: 'assistant.text.done', text: '我很好' },
++      { type: 'assistant.audio.started' },
++      { type: 'assistant.audio.delta', pcmBase64: 'AAEC' },
++      { type: 'assistant.audio.done' },
++      { type: 'response.canceled' },
++      { type: 'session.closed' },
++      { type: 'error', code: 'VOICE_SESSION_IDLE_TIMEOUT', message: 'idle', category: 'recoverable' },
++    ]
++    for (const frame of frames) {
++      expect(parseServerMessage(JSON.stringify(frame))).toEqual(frame)
++    }
++    expect(parseServerMessage('not json')).toBeNull()
++    expect(parseServerMessage('{"type":"unknown"}')).toBeNull()
++    expect(parseServerMessage('{"type":"session.created"}')).toBeNull()
++    expect(parseServerMessage('{"type":"error","code":"X","message":"m","category":"bogus"}')).toBeNull()
++  })
++
++  it('classifies close codes into fatal vs recoverable', () => {
++    expect(classifyCloseCode(4401).category).toBe('fatal')
++    expect(classifyCloseCode(1008).category).toBe('fatal')
++    expect(classifyCloseCode(4429).code).toBe('VOICE_RATE_LIMITED')
++    expect(classifyCloseCode(1006).category).toBe('recoverable')
++  })
++})
++
++describe('realtime bridge client: session handshake and message flow', () => {
++  it('fetches token, sends session.start first, and separates bridgeSessionId from upstreamSessionId', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({ socket })
++    const promise = client.connect()
++    await flushMicrotasks()
++    socket.emitOpen()
++
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    expect(socket.readyState).toBe(1)
++    const start = firstSent(socket)
++    expect(start.type).toBe('session.start')
++    expect(start.token).toBe('v1.payload.signature')
++    expect(start.sessionId).toBe('vs_test_binding_001')
++    expect(typeof start.requestId).toBe('string')
++
++    socket.emitMessage({ type: 'session.created', sessionId: 'upstream_doubao_987' })
++    const result = await promise
++    expect(result).toEqual({ bridgeSessionId: 'vs_test_binding_001', upstreamSessionId: 'upstream_doubao_987' })
++    expect(client.bridgeSessionId).toBe('vs_test_binding_001')
++    expect(client.upstreamSessionId).toBe('upstream_doubao_987')
++    expect(client.isConnected).toBe(true)
++    client.close()
++  })
++
++  it('delivers all 12 downstream messages after connection', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const received: VoiceBridgeServerMessage[] = []
++    const { client } = makeClient({ socket, onMessage: (message) => received.push(message) })
++    await connectWithCreated(client, socket, 'up_1')
++    socket.emitMessage({ type: 'transcript.started' })
++    socket.emitMessage({ type: 'transcript.delta', delta: 'a' })
++    socket.emitMessage({ type: 'transcript.completed', text: 'abc' })
++    socket.emitMessage({ type: 'assistant.text.delta', delta: 'b' })
++    socket.emitMessage({ type: 'assistant.text.done', text: 'bcd' })
++    socket.emitMessage({ type: 'assistant.audio.started' })
++    socket.emitMessage({ type: 'assistant.audio.delta', pcmBase64: 'AAEC' })
++    socket.emitMessage({ type: 'assistant.audio.done' })
++    socket.emitMessage({ type: 'response.canceled' })
++    socket.emitMessage({ type: 'session.closed' })
++    socket.emitMessage({ type: 'error', code: 'VOICE_UPSTREAM_DISCONNECTED', message: 'lost', category: 'reconnect' })
++    expect(received.map((m) => m.type)).toEqual([
++      'session.created',
++      'transcript.started',
++      'transcript.delta',
++      'transcript.completed',
++      'assistant.text.delta',
++      'assistant.text.done',
++      'assistant.audio.started',
++      'assistant.audio.delta',
++      'assistant.audio.done',
++      'response.canceled',
++      'session.closed',
++      'error',
++    ])
++    client.close()
++  })
++
++  it('sends 6 upstream message types with 640B audio frame validation', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({ socket })
++    await connectWithCreated(client, socket, 'up_1')
++    expect(() => client.sendAudioFrame(new Uint8Array(641))).toThrowError(RealtimeBridgeError)
++    expect(() => client.sendAudioFrame(new Uint8Array(0))).toThrowError(RealtimeBridgeError)
++    const frame = new Uint8Array(640).fill(7)
++    client.sendAudioFrame(frame)
++    client.sendResponseCancel()
++    client.sendPause()
++    client.sendResume()
++    client.sendEnd()
++    const messages = socket.sent.slice(1).map((raw) => JSON.parse(raw) as Record<string, unknown>)
++    expect(messages.map((m) => m.type)).toEqual([
++      'audio.append',
++      'response.cancel',
++      'session.pause',
++      'session.resume',
++      'session.end',
++    ])
++    expect(messages[0].pcmBase64).toBe(bytesToBase64(frame))
++    client.close()
++  })
++
++  it('treats idle timeout error + close as terminal without session.closed', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const received: VoiceBridgeServerMessage[] = []
++    const errors: RealtimeBridgeError[] = []
++    const { client } = makeClient({ socket, onMessage: (m) => received.push(m), onError: (e) => errors.push(e) })
++    await connectWithCreated(client, socket, 'up_1')
++    socket.emitMessage({ type: 'error', code: 'VOICE_SESSION_IDLE_TIMEOUT', message: 'idle', category: 'recoverable' })
++    socket.emitClose(1000)
++    expect(received.some((m) => m.type === 'error' && m.code === 'VOICE_SESSION_IDLE_TIMEOUT')).toBe(true)
++    expect(received.some((m) => m.type === 'session.closed')).toBe(false)
++    expect(errors[0]?.code).toBe('VOICE_SESSION_IDLE_TIMEOUT')
++    expect(errors[0]?.category).toBe('recoverable')
++    expect(client.isConnected).toBe(false)
++    client.close()
++  })
++
++  it('closes idempotently and removes all listeners', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({ socket })
++    await connectWithCreated(client, socket, 'up_1')
++    client.close()
++    client.close()
++    expect(socket.closeCalls).toHaveLength(1)
++    expect(socket.listenerCount).toBe(0)
++  })
++})
++
++describe('realtime bridge client: failure cleanup', () => {
++  it('rejects insecure context before requesting token', async () => {
++    const fetchToken = vi.fn()
++    const { client } = makeClient({ fetchToken, isSecureContext: false })
++    await expect(client.connect()).rejects.toMatchObject({ code: 'INSECURE_CONTEXT', category: 'fatal' })
++    expect(fetchToken).not.toHaveBeenCalled()
++  })
++
++  it('does not create WebSocket when token fetch fails (403/429)', async () => {
++    const fetchToken = vi.fn().mockRejectedValue(new Error('origin denied'))
++    const { client, sockets } = makeClient({ fetchToken })
++    await expect(client.connect()).rejects.toBeInstanceOf(RealtimeBridgeError)
++    expect(sockets).toHaveLength(0)
++    client.close()
++  })
++
++  it('rejects and detaches listeners when server closes before session.created', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({ socket })
++    const promise = client.connect()
++    await flushMicrotasks()
++    socket.emitOpen()
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    socket.emitClose(4401)
++    await expect(promise).rejects.toMatchObject({ code: 'VOICE_WS_CLOSE_4401', category: 'fatal' })
++    expect(socket.listenerCount).toBe(0)
++    expect(client.isConnected).toBe(false)
++  })
++
++  it('rejects on session.start authorization error without waiting for session.closed', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({ socket })
++    const promise = client.connect()
++    await flushMicrotasks()
++    socket.emitOpen()
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    socket.emitMessage({
++      type: 'error',
++      code: 'VOICE_SESSION_UNAUTHORIZED',
++      message: 'invalid token',
++      category: 'fatal',
++    })
++    await expect(promise).rejects.toMatchObject({
++      code: 'VOICE_SESSION_UNAUTHORIZED',
++      category: 'fatal',
++    })
++    expect(socket.listenerCount).toBe(0)
++    expect(socket.closeCalls.length).toBe(1)
++  })
++
++  it('aborts pending connect and removes listeners without leaking WebSocket', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({ socket })
++    const controller = new AbortController()
++    const promise = client.connect(controller.signal)
++    await flushMicrotasks()
++    socket.emitOpen()
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    controller.abort()
++    await expect(promise).rejects.toMatchObject({ code: 'VOICE_CONNECT_ABORTED' })
++    expect(socket.listenerCount).toBe(0)
++    expect(socket.closeCalls.length).toBe(1)
++  })
++})
++
++describe('gate-1 shared protocol contract fixture (frontend side)', () => {
++  const fixturePath = resolve(process.cwd(), 'tests/fixtures/bridge-gate1-contract.json')
++  const fixture = JSON.parse(readFileSync(fixturePath, 'utf-8')) as {
++    upstream: Record<string, unknown>[]
++    downstream: VoiceBridgeServerMessage[]
++  }
++
++  it('parses all 12 downstream messages in the shared backend contract fixture', () => {
++    expect(fixture.downstream).toHaveLength(12)
++    for (const expected of fixture.downstream) {
++      expect(parseServerMessage(JSON.stringify(expected))).toEqual(expected)
++    }
++  })
++
++  it('produces the 6 upstream messages in the shared backend contract fixture', async () => {
++    const socket = new FakeWebSocket('ws://localhost/api/v1/voice/realtime')
++    const { client } = makeClient({
++      socket,
++      fetchToken: vi.fn().mockResolvedValue({
++        ...tokenResponse,
++        sessionId: fixture.upstream[0].sessionId,
++        token: fixture.upstream[0].token,
++      }),
++    })
++    const promise = client.connect()
++    await flushMicrotasks()
++    socket.emitOpen()
++    await vi.waitFor(() => expect(socket.sent.length).toBe(1))
++    const sentStart = JSON.parse(socket.sent[0]) as Record<string, unknown>
++    expect(typeof sentStart.requestId).toBe('string')
++    expect({ ...sentStart, requestId: fixture.upstream[0].requestId }).toEqual(fixture.upstream[0])
++    socket.emitMessage({ type: 'session.created', sessionId: 'upstream_doubao_987' })
++    await promise
++
++    const audioBase64 = fixture.upstream[1].pcmBase64 as string
++    const frame = new Uint8Array(640)
++    const binary = atob(audioBase64)
++    for (let i = 0; i < binary.length; i += 1) frame[i] = binary.charCodeAt(i)
++    client.sendAudioFrame(frame)
++    client.sendResponseCancel()
++    client.sendPause()
++    client.sendResume()
++    client.sendEnd()
++    expect(socket.sent.slice(1).map((raw) => JSON.parse(raw))).toEqual(fixture.upstream.slice(1))
++    client.close()
++  })
++})
